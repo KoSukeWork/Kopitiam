@@ -19,6 +19,7 @@ import hmac
 import json
 import secrets
 import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -192,7 +193,7 @@ class PeerService:
             return
         handler = type("PeerHandler", (_PeerHandler,), {"service": self})
         try:
-            self.server = ThreadingHTTPServer((self.host, self.port), handler)
+            self.server = QuietHTTPServer((self.host, self.port), handler)
         except OSError as e:
             raise PeerError(f"团队端口 {self.host}:{self.port} 打不开（{e}）") from None
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -369,6 +370,19 @@ def _clean_staging(max_age: float = 24 * 3600) -> None:
 
 
 # ---- 团队端口上的请求处理 ----
+
+# 对方已经断开连接（WinError 10053 / 10054、Broken pipe）：正常现象，不是服务出错
+CLIENT_GONE = (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)
+
+
+class QuietHTTPServer(ThreadingHTTPServer):
+    """对方中途断开（刷新、关页、网络断了）时不打印堆栈；真出错照常打印。"""
+
+    def handle_error(self, request, client_address) -> None:
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
+
 
 class _PeerHandler(BaseHTTPRequestHandler):
     service: PeerService

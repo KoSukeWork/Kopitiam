@@ -492,3 +492,35 @@ def test_open_attachment_endpoint(server, monkeypatch):
     for bad in ("../chat.db", "..", "", "nope.md"):  # 只能打开附件目录里的文件
         assert post({"name": bad})[1]["ok"] is False
     assert opened == [("000001_0_plan.md", False), ("000001_0_plan.md", True), ("000002_0_run.bat", True)]
+
+
+class _GoneWriter:
+    """模拟浏览器已经断开的连接：写就报 WinError 10053。"""
+
+    def __init__(self):
+        self.writes = 0
+
+    def write(self, b):
+        self.writes += 1
+        raise ConnectionAbortedError(10053, "你的主机中的软件中止了一个已建立的连接。")
+
+
+def test_send_to_closed_browser_is_quiet_and_writes_once():
+    h = web._Handler.__new__(web._Handler)
+    h.request_version, h.requestline, h.close_connection = "HTTP/1.1", "GET /api/backup HTTP/1.1", False
+    h.wfile = _GoneWriter()
+    h._json({"ok": True})  # 以前这里抛出去，被 do_GET 的 except OSError 接住后又写一次，打出两层堆栈
+    assert h.wfile.writes == 1 and h.close_connection
+
+
+@pytest.mark.parametrize("exc, printed", [(ConnectionAbortedError(10053, "x"), False),
+                                          (ConnectionResetError(10054, "x"), False),
+                                          (BrokenPipeError(32, "x"), False),
+                                          (ValueError("真出错"), True)])
+def test_server_only_prints_real_errors(server, capsys, exc, printed):
+    srv, _, _ = server
+    try:
+        raise exc
+    except Exception:
+        srv.handle_error(None, ("127.0.0.1", 1))
+    assert ("Traceback" in capsys.readouterr().err) is printed

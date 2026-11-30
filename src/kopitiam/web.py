@@ -65,7 +65,7 @@ class WriteGate:
                 raise ValueError("网页还在结束已有写入，请稍后重试恢复")
 
 
-class _WebServer(ThreadingHTTPServer):
+class _WebServer(peer.QuietHTTPServer):
     peer_service: peer.PeerService | None = None
     wake_service: WakeService | None = None
 
@@ -200,11 +200,15 @@ class _Handler(BaseHTTPRequestHandler):
         return self.headers.get("X-Token", "") == self.token
 
     def _send_bytes(self, body: bytes, ctype: str, code: int = 200) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        except peer.CLIENT_GONE:
+            # 浏览器刷新、关页或休眠时会先断开；这里吞掉，免得外层 except OSError 又往断开的连接写一次
+            self.close_connection = True
 
     def _json(self, obj, code: int = 200) -> None:
         self._send_bytes(json.dumps(obj, ensure_ascii=False).encode("utf-8"),
