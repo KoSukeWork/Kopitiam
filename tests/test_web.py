@@ -524,3 +524,58 @@ def test_server_only_prints_real_errors(server, capsys, exc, printed):
     except Exception:
         srv.handle_error(None, ("127.0.0.1", 1))
     assert ("Traceback" in capsys.readouterr().err) is printed
+
+
+def test_token_survives_restart_and_boot_changes(home):
+    def start():
+        srv, token, url = web.make_server(port=0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        _, body = _get(_base(srv) + "/api/state", {"X-Token": token})
+        srv.shutdown()
+        srv.server_close()
+        return token, json.loads(body)["boot"]
+
+    token1, boot1 = start()
+    token2, boot2 = start()
+    assert token1 == token2 and len(token1) >= 16  # 重启后旧标签页的地址还能用
+    assert (config.data_dir() / "web_token").read_text(encoding="utf-8") == token1
+    assert boot1 and boot2 and boot1 != boot2  # 网页靠它发现重启，自动刷新一次
+    (config.data_dir() / "web_token").unlink()  # 删掉文件 = 换一个新 token
+    assert start()[0] != token1
+
+
+def test_page_reloads_once_after_restart_unless_something_is_unsaved():
+    code = "let bootId" + web.INDEX_HTML.split("let bootId", 1)[1].split("async function poll()", 1)[0]
+    stubs = """
+let reloads = 0, pendingFiles = [], restartRequired = false;
+const chatDrafts = new Map();
+const els = {modal: {hidden: true}, text: {value: ""}};
+const $ = (id) => els[id];
+const document = {activeElement: null};
+const location = {reload: () => { reloads++; }};
+"""
+    probe = """
+const out = {};
+out.first = [reloadIfRestarted("a"), reloadIfRestarted("a"), reloadIfRestarted(undefined)];
+els.text.value = "写了一半";
+out.typing = reloadIfRestarted("b");
+els.text.value = ""; pendingFiles = [{path: "x"}];
+out.files = reloadIfRestarted("b");
+pendingFiles = []; chatDrafts.set("agent:x", {text: "别的对话里的草稿", files: []});
+out.draft = reloadIfRestarted("b");
+chatDrafts.clear(); els.modal.hidden = false;
+out.modal = reloadIfRestarted("b");
+els.modal.hidden = true; document.activeElement = {tagName: "INPUT", value: "密码"};
+out.input = reloadIfRestarted("b");
+restartRequired = true;
+out.restoreWaiting = reloadIfRestarted("b");
+restartRequired = false; document.activeElement = null;
+out.clean = reloadIfRestarted("b");
+out.reloads = reloads;
+console.log(JSON.stringify(out));
+"""
+    r = _run_js(stubs + code + probe)
+    assert r["first"] == [False, False, False]  # 第一次只记下编号；没变、没带编号都不刷
+    assert not any(r[k] for k in ("typing", "files", "draft", "modal", "input"))  # 有没保存的东西就先等等
+    assert r["restoreWaiting"] and r["clean"] and r["reloads"] == 2

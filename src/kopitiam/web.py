@@ -20,7 +20,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import backup, db, peer
-from .config import FILE_MAX, PEER_PORT, WEB_PORT, files_dir, safe
+from .config import FILE_MAX, PEER_PORT, WEB_PORT, data_dir, files_dir, safe
 from .db import Chat
 from .wake import board, detector
 from .wake import service as wake_service
@@ -116,6 +116,27 @@ def open_local(path: Path, folder: bool = False) -> None:
         subprocess.Popen(["xdg-open", str(path.parent if folder else path)])
 
 
+def _web_token() -> str:
+    """网页 token：存在 KOPITIAM_HOME/web_token 里一直用同一个，kopitiam web 重启后旧标签页还能接着用。
+
+    不放进 chat.db：那样会跟着云备份上传，恢复时还会被换掉。删掉这个文件，下次启动就换一个新的。
+    """
+    path = data_dir() / "web_token"
+    try:
+        token = path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        token = ""
+    if len(token) >= 16:
+        return token
+    token = secrets.token_urlsafe(16)
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+            f.write(token)
+    except OSError as e:  # 存不下来也照样能用，只是下次启动会换 token
+        print(f"警告：网页 token 存不下来（{e}），kopitiam web 重启后要用新地址打开")
+    return token
+
+
 def make_server(port: int = WEB_PORT, *, peer_host: str = "0.0.0.0", peer_port: int = PEER_PORT,
                 share: bool | None = None, wake: bool = False) -> tuple[ThreadingHTTPServer, str, str]:
     """起 HTTP 服务，返回 (server, token, url)。port=0 让系统随机分配（测试用）。
@@ -128,7 +149,7 @@ def make_server(port: int = WEB_PORT, *, peer_host: str = "0.0.0.0", peer_port: 
         db.purge_stale()  # 启动时清理很久不用、又没有消息的旧身份
     except Exception:
         pass
-    token = secrets.token_urlsafe(16)
+    token = _web_token()
     user = db.user_id()
     service = peer.PeerService(peer_host, peer_port)
 
@@ -136,6 +157,7 @@ def make_server(port: int = WEB_PORT, *, peer_host: str = "0.0.0.0", peer_port: 
         pass
 
     Handler.token = token
+    Handler.boot = secrets.token_hex(8)  # 每次启动都不同：网页看到它变了，就自动刷新一次，不留旧状态
     Handler.user_id_value = user
     Handler.service = service
     try:
@@ -181,6 +203,7 @@ def run(port: int = WEB_PORT, open_browser: bool = True, *, peer_host: str = "0.
 class _Handler(BaseHTTPRequestHandler):
     server_version = "kopitiam-web"
     token: str = ""
+    boot: str = ""
     user_id_value: int = 0
     service: peer.PeerService
 
@@ -250,7 +273,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._json({"agents": chat.agents_brief(), "messages": msgs,
                                "restart_required": self.server.backup.read_only,
                                "groups": chat.groups_brief(), "deliveries": chat.delivery_updates(), "wake": wake,
-                               "needs_you": needs_you})
+                               "needs_you": needs_you, "boot": self.boot})
         if u.path == "/api/board":
             if not self._token_header_ok():
                 return self._deny()
@@ -2448,14 +2471,32 @@ function setConn(state) {
   b.dataset.state = state;
   b.hidden = !state;
   if (state) b.replaceChildren(el("span", "dot"), el("span", "", state === "token"
-    ? "这个网页已失效：kopitiam web 重启过，请打开终端里新打印的地址"
+    ? "这个网页的地址已失效（token 换过了），请打开终端里 kopitiam web 打印的地址"
     : "连不上 kopitiam web（可能已经关掉了），新消息不会显示；重新运行 kopitiam web 后用新地址打开"));
+}
+
+// kopitiam web 重启过（启动编号变了）：页面里记的进度、群、送达状态可能已经旧了，刷新一次从头加载。
+// 正在输入、有没发的附件、开着弹窗时先不刷，免得丢东西，下一轮再看；等着重开的只读页面直接刷
+let bootId = "";
+function nothingUnsaved() {
+  const a = document.activeElement;
+  return $("modal").hidden && !$("text").value.trim() && !pendingFiles.length
+    && ![...chatDrafts.values()].some(d => d.text?.trim() || d.files?.length)
+    && !(a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA") && a.value);
+}
+function reloadIfRestarted(boot) {
+  if (!boot) return false;
+  if (!bootId) bootId = boot;
+  if (boot === bootId || !(restartRequired || nothingUnsaved())) return false;
+  location.reload();
+  return true;
 }
 
 async function poll() {
   let st;
   try { st = await api("/api/state?after=" + lastId); } catch (e) { setConn("down"); return; }
-  if (st.error === "forbidden") { setConn("token"); return; }  // token 不对：服务重启过
+  if (st.error === "forbidden") { setConn("token"); return; }  // token 不对：web_token 删过，或者是改成固定 token 以前的老地址
+  if (reloadIfRestarted(st.boot)) return;
   setConn("");
   applyRestoreState(st.restart_required);
   renderBoardBadge(st.needs_you);
