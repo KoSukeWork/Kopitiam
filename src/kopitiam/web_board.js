@@ -154,7 +154,7 @@ function boardRow(agent, data) {
     const age = boardAge(Date.parse(agent.oldest_at));
     const mentions = el("div", "board-mentions");
     mentions.append(el("strong", "", agent.unread_count + " 条"), el("span", "", age ? " · 最早 " + age + "前" : " · 刚刚"));
-    detail.append(mentions, el("div", "board-faint", "来自 " + agent.senders.join("、")));
+    detail.append(mentions, el("div", "board-faint", "来自 " + agent.senders.map(shown).join("、")));
     if (agent.groups.length) {
       const groups = el("div", "board-groups");
       for (const group of agent.groups) {
