@@ -171,14 +171,13 @@ def hook_entries(exe: str) -> dict:
     }
 
 
-def _is_ours(group) -> bool:
+def owns_hook(hook: dict) -> bool:
     try:
-        return any(h.get("args", [])[:1] == ["hook"] and Path(h["command"]).stem.lower() == "kopitiam"
-                   for h in group.get("hooks", []))
+        return hook.get("args", [])[:1] == ["hook"] and Path(hook["command"]).stem.lower() == "kopitiam"
     except (AttributeError, KeyError, TypeError):
         return False
 
 
 def install(settings: Path, exe: str, *, remove: bool = False) -> str:
     """只增删 kopitiam 自己的 hook，不动别的；改之前先备份成 settings.json.bak。"""
-    return hookfile.merge(settings, hook_entries(exe), _is_ours, remove=remove)
+    return hookfile.merge(settings, hook_entries(exe), owns_hook, remove=remove)

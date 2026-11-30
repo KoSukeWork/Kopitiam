@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 from urllib.parse import quote
@@ -27,6 +28,7 @@ from . import detector, signals
 PLUGIN = Path(__file__).with_name("dsh_wake.mjs")
 BEGIN = "# >>> kopitiam 自动唤醒（kopitiam setup dsh 加的；kopitiam setup dsh --remove 会删掉这一段）"
 END = "# <<< kopitiam 自动唤醒"
+PLUGIN_NAME = re.compile(r"kopitiam-wake(?:-[0-9a-f]{8})?\.mjs")
 
 
 def calling(host: int) -> tuple[str, str | None, str | None] | None:
@@ -91,8 +93,9 @@ def profiles_dir() -> Path:
 
 def target_profiles(base: Path) -> list[Path]:
     """默认装进已经配了 kopitiam MCP 的 profile（cordis.patch.yml 里有 serverName: kopitiam）。"""
+    server = re.compile(r"""^\s*serverName:\s*(['"]?)kopitiam\1\s*(?:#.*)?$""", re.MULTILINE)
     return [p.parent for p in sorted(base.glob("*/cordis.patch.yml"))
-            if "serverName: kopitiam" in p.read_text(encoding="utf-8")]
+            if server.search(p.read_text(encoding="utf-8-sig"))]
 
 
 def patch_block(plugin: Path) -> str:
@@ -105,11 +108,15 @@ def _strip(text: str) -> str:
     out, inside = [], False
     for line in text.splitlines(keepends=True):
         if line.rstrip("\r\n") == BEGIN:
+            if inside:
+                raise ValueError("唤醒插件配置缺少结束标记")
             inside = True
         elif inside and line.rstrip("\r\n") == END:
             inside = False
         elif not inside:
             out.append(line)
+    if inside:
+        raise ValueError("唤醒插件配置缺少结束标记")
     return "".join(out)
 
 
@@ -120,20 +127,42 @@ def installed_name() -> str:
     return f"kopitiam-wake-{hashlib.sha256(PLUGIN.read_bytes()).hexdigest()[:8]}.mjs"
 
 
+def installed_plugins(profile: Path) -> set[Path]:
+    return {path for path in profile.glob("kopitiam-wake*.mjs") if PLUGIN_NAME.fullmatch(path.name)}
+
+
+def plugin_status(profile: Path) -> tuple[bool, bool]:
+    """返回是否装过以及配置和插件文件是否都已是最新。"""
+    path = profile / "cordis.patch.yml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    plugins = installed_plugins(profile)
+    has_block = _strip(text) != text
+    plugin = profile / installed_name()
+    current = (has_block and text.splitlines().count(BEGIN) == 1 and patch_block(plugin).rstrip() in text
+               and plugins == {plugin} and plugin.is_file() and plugin.read_bytes() == PLUGIN.read_bytes())
+    return has_block or bool(plugins), current
+
+
 def install(profile: Path, *, remove: bool = False) -> Path:
     """装进（或删掉）一个 profile；返回插件文件的位置。改之前先备份成 cordis.patch.yml.bak-kopitiam。"""
     patch = profile / "cordis.patch.yml"
     text = ""
-    if patch.exists():
+    had_patch = patch.exists()
+    if had_patch:
         text = patch.read_text(encoding="utf-8")
-        shutil.copy2(patch, patch.with_name(patch.name + ".bak-kopitiam"))
     text = _strip(text)
+    if had_patch:
+        shutil.copy2(patch, patch.with_name(patch.name + ".bak-kopitiam"))
     plugin = profile / installed_name()
     if not remove:
         shutil.copyfile(PLUGIN, plugin)  # 先放插件再改 patch：web profile 一改 patch 就会热加载
         text = (text.rstrip("\n") + "\n\n" if text.strip() else "") + patch_block(plugin)
-    patch.write_text(text, encoding="utf-8")
-    for old in profile.glob("kopitiam-wake*.mjs"):  # 以前装的版本（dsh 已经加载的留在内存里，删文件不影响）
+    if not remove or had_patch:
+        patch.write_text(text, encoding="utf-8")
+    for old in installed_plugins(profile):  # 以前装的版本（dsh 已经加载的留在内存里，删文件不影响）
         if remove or old != plugin:
             old.unlink(missing_ok=True)
     return plugin

@@ -23,17 +23,55 @@ def exe_path() -> str:
     raise RuntimeError("找不到 kopitiam 可执行文件，请先用 uv tool install 安装")
 
 
-def merge(path: Path, entries: dict, is_ours: Callable[[dict], bool], *, remove: bool = False) -> str:
-    data: dict = {}
-    if path.exists():
-        raw = path.read_text(encoding="utf-8")
+def read_object(path: Path) -> dict:
+    try:
+        raw = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return {}
+    try:
         data = json.loads(raw) if raw.strip() else {}
+    except ValueError as e:
+        raise ValueError(f"{path}：{e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{path} 的顶层应是 JSON 对象")
+    return data
+
+
+def _events(data: dict, path: Path) -> dict:
+    hooks = data.get("hooks", {})
+    if not isinstance(hooks, dict) or any(
+            not isinstance(groups, list) or any(
+                not isinstance(group, dict) or not isinstance(group.get("hooks"), list) for group in groups
+            ) for groups in hooks.values()):
+        raise ValueError(f"{path} 的 hooks 格式不正确")
+    return hooks
+
+
+def owned_groups(path: Path, owns_hook: Callable[[dict], bool]) -> dict:
+    owned = {}
+    for event, groups in _events(read_object(path), path).items():
+        for group in groups:
+            ours = [h for h in group["hooks"] if owns_hook(h)]
+            if ours:
+                owned.setdefault(event, []).append(group | {"hooks": ours})
+    return owned
+
+
+def merge(path: Path, entries: dict, owns_hook: Callable[[dict], bool], *, remove: bool = False) -> str:
+    data = read_object(path)
+    hooks = _events(data, path)
+    data["hooks"] = hooks
+    if path.exists():
         shutil.copy2(path, path.with_name(path.name + ".bak"))
-    hooks = data.setdefault("hooks", {})
-    for event, group in entries.items():
-        groups = [g for g in hooks.get(event, []) if not is_ours(g)]
-        if not remove:
-            groups.append(group)
+    for event in dict.fromkeys([*hooks, *entries]):
+        groups = []
+        for group in hooks.get(event, []):
+            # 同组里也可能有用户的 hook，只删 kopitiam 自己的命令。
+            others = [h for h in group["hooks"] if not owns_hook(h)]
+            if others or not group["hooks"]:
+                groups.append(group | {"hooks": others})
+        if not remove and event in entries:
+            groups.append(entries[event])
         if groups:
             hooks[event] = groups
         else:

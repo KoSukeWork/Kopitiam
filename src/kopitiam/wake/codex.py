@@ -30,7 +30,7 @@ import subprocess
 import time
 import uuid
 from contextlib import closing
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from ..config import norm, safe, wake_dir
 from . import hookfile, notify, signals
@@ -504,18 +504,22 @@ def hook_entries(exe: str) -> dict:
     }
 
 
-def _is_ours(group) -> bool:
+def owns_hook(hook: dict) -> bool:
     try:
-        return any("kopitiam" in h["command"].lower() and " hook codex-" in h["command"]
-                   for h in group.get("hooks", []))
+        exe, marker, _ = hook["command"].partition(" hook codex-")
     except (AttributeError, KeyError, TypeError):
         return False
+    if exe.startswith('"') and exe.endswith('"'):
+        exe = exe[1:-1]
+    elif any(c.isspace() for c in exe):
+        return False
+    return bool(marker) and PureWindowsPath(exe).stem.lower() == "kopitiam"
 
 
 def install(path: Path, exe: str, *, remove: bool = False) -> str:
     """只增删 kopitiam 自己的几个 hook，不动别的；改之前先备份成 hooks.json.bak。
     顺便登记 Windows 通知的发送者名字（Codex 闲着时靠通知提醒用户）。"""
-    done = hookfile.merge(path, hook_entries(exe), _is_ours, remove=remove)
+    done = hookfile.merge(path, hook_entries(exe), owns_hook, remove=remove)
     if remove:
         notify.unregister()
     else:

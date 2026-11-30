@@ -51,14 +51,20 @@ def typed() -> None:
             detector.user_spoke("pi", pid=int(pid), at=obj.get("at"))
 
 
-def extensions_dir() -> Path:
+def config_dir() -> Path:
     base = os.environ.get("PI_CODING_AGENT_DIR")
-    return (Path(base) if base else Path.home() / ".pi" / "agent") / "extensions"
+    return Path(base) if base else Path.home() / ".pi" / "agent"
 
 
-def install(dest_dir: Path, *, remove: bool = False) -> Path:
+def extensions_dir() -> Path:
+    return config_dir() / "extensions"
+
+
+def install(dest_dir: Path, *, remove: bool = False, backup: bool = False) -> Path:
     """把扩展复制进 pi 的扩展目录（或删掉）；只动 kopitiam-wake.ts 这一个文件。"""
     dest = dest_dir / INSTALLED_NAME
+    if backup and dest.is_file():
+        shutil.copy2(dest, dest.with_suffix(dest.suffix + ".bak"))
     if remove:
         dest.unlink(missing_ok=True)
     else:

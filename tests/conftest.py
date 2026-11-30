@@ -38,10 +38,17 @@ def toasts(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def home(monkeypatch):
-    """每个测试一个独立的 KOPITIAM_HOME（函数里读环境变量，随时生效）。"""
+    """每个测试用独立的数据目录和 agent 配置目录。"""
     root = Path(tempfile.gettempdir()) / f"kopitiam-test-{uuid.uuid4().hex[:10]}"
     root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("KOPITIAM_HOME", str(root))
+    user_home = root / "user"
+    user_home.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(user_home))
+    monkeypatch.setenv("HOME", str(user_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_home / "claude-config"))
+    monkeypatch.setenv("CODEX_HOME", str(user_home / "codex-config"))
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(user_home / "pi-config"))
     from kopitiam.export import agy, claude, codex, dsh, pi
     for adapter in (agy, claude, codex, dsh, pi):
         monkeypatch.setattr(adapter, "ROOT", root / "agent-logs" / adapter.__name__.rsplit(".", 1)[-1] / "sessions")

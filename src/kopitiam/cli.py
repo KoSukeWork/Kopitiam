@@ -35,7 +35,9 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("wake", help="单独运行自动唤醒（不开网页时用；开着 kopitiam web 就不需要）")
 
     ps = sub.add_parser("setup", help="给 agent 安装自动唤醒需要的配置")
-    ps.add_argument("agent", choices=["claude", "codex", "dsh", "pi"])
+    ps.add_argument("agent", nargs="?", choices=["claude", "codex", "dsh", "pi"],
+                    help="可指定一个 agent，默认自动检查并安装所有已接入的 agent")
+    ps.add_argument("--check", action="store_true", help="只检查各 agent 的接入和唤醒配置，不改文件")
     ps.add_argument("--print", dest="print_only", action="store_true", help="只打印要加的配置，不改文件")
     ps.add_argument("--remove", action="store_true", help="删掉 kopitiam 加的配置")
     ps.add_argument("--profile", action="append", default=None,
@@ -55,7 +57,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     if args.cmd == "mcp":
         from .mcp_server import run
         run(args.kind, args.name)
@@ -68,6 +71,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "wake":
         return _run_wake()
     if args.cmd == "setup":
+        if args.check and (args.agent or args.remove or args.print_only or args.profile):
+            parser.error("setup --check 请单独使用")
+        if args.agent is None:
+            if args.print_only:
+                parser.error("setup --print 要指定 agent，检查全部请用 setup --check")
+            if args.profile:
+                parser.error("--profile 要和 setup dsh 一起用")
+            from .wake.setup import run
+            return run(check=args.check, remove=args.remove)
         return _run_setup(args)
     if args.cmd == "hook":
         return _run_hook(args.event)
@@ -155,11 +167,11 @@ def _run_setup_dsh(args) -> int:
             print(f"会把插件复制到 {profile / dsh.installed_name()}，并在 {profile / 'cordis.patch.yml'} 末尾加：\n"
                   + dsh.patch_block(profile / dsh.installed_name()))
             continue
-        before = {p.name for p in profile.glob("kopitiam-wake*.mjs")}
-        updated |= bool(before) and dsh.installed_name() not in before
+        before = dsh.installed_plugins(profile)
+        updated |= bool(before) and profile / dsh.installed_name() not in before
         try:
             dsh.install(profile, remove=args.remove)
-        except OSError as e:
+        except (OSError, ValueError) as e:
             print(f"错误：{profile.name}：{e}", file=sys.stderr)
             return 1
         print(f"{'已删除' if args.remove else '已安装'}：{profile.name} profile"

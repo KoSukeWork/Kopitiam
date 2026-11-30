@@ -194,14 +194,21 @@ agy mcp add kopitiam "<KOPITIAM>" mcp --kind agy
 
 ## 第 4 步：装自动唤醒
 
-用第 2 步的 `<KOPITIAM>` 运行，只装用户选了、还没装的。已经装过的再运行一次也安全：不会加出重复的条目，插件有新版本就换上。想先看会改什么，加 `--print`。NextChat 没有自动唤醒，跳过；agy 只弹通知（Google 条款），也跳过。
+先用第 2 步的 `<KOPITIAM>` 检查接入和版本，再安装或更新。批量命令只会改已接入 kopitiam 且需要安装或更新的接收端。
+
+```powershell
+& "<KOPITIAM>" setup --check
+& "<KOPITIAM>" setup
+```
+
+如果用户只选了其中一部分，按下面的单 agent 命令运行。agy 只弹通知，NextChat 无法自动唤醒，两者都不用 setup。
 
 | agent | 命令 | 它会改什么（自己备份成） | 之后要做的 |
 |---|---|---|---|
-| Claude Code | `& "<KOPITIAM>" setup claude` | 在 `~\.claude\settings.json` 加两个 hook（`settings.json.bak`） | 重开 Claude Code |
-| Codex | `& "<KOPITIAM>" setup codex` | 在 `~\.codex\hooks.json` 加三个 hook（`hooks.json.bak`）；在注册表 `HKCU\Software\Classes\AppUserModelId\Kopitiam` 登记 Windows 通知的发送者名字 | 让用户在 Codex 里确认信任这几个新 hook（命令行用 `/hooks` 查看），然后重开 Codex |
-| pi | `& "<KOPITIAM>" setup pi` | 复制扩展到 `~\.pi\agent\extensions\kopitiam-wake.ts` | 重开 pi |
-| dsh | `& "<KOPITIAM>" setup dsh --profile <profile>`（必须在第 3 步之后：它只装进已经配了 kopitiam 的 profile） | 复制插件到那个 profile，在 `cordis.patch.yml` 末尾加一段（`cordis.patch.yml.bak-kopitiam`） | 网页版第一次装会自动重新加载；以前装过插件，或者是别的 profile，要重开 dsh |
+| Claude Code | `& "<KOPITIAM>" setup claude` | 在 `~\.claude\settings.json` 加唤醒 hook，包括 `Stop`（`settings.json.bak`） | 重开 Claude Code |
+| Codex | `& "<KOPITIAM>" setup codex` | 在 `~\.codex\hooks.json` 加三个 hook（`hooks.json.bak`），并在注册表 `HKCU\Software\Classes\AppUserModelId\Kopitiam` 登记 Windows 通知的发送者名字 | 让用户在 Codex 里确认信任这几个新 hook（命令行用 `/hooks` 查看），然后重开 Codex |
+| pi | `& "<KOPITIAM>" setup pi` | 复制扩展到 `~\.pi\agent\extensions\kopitiam-wake.ts`（批量更新时备份成 `kopitiam-wake.ts.bak`） | 重开 pi |
+| dsh | `& "<KOPITIAM>" setup dsh --profile <profile>` | 复制插件到那个 profile，在 `cordis.patch.yml` 末尾加一段（`cordis.patch.yml.bak-kopitiam`） | 按输出重开 dsh |
 
 Codex 不装 hook 也能叫醒：桌面版，以及 codex-cli 0.163 起默认的命令行（对话放在共享 daemon 上），都直接能叫醒。装 hook 的好处有两个：
 - 对话在命令行窗口自己里面时（旧版本），靠它接力；
@@ -209,17 +216,7 @@ Codex 不装 hook 也能叫醒：桌面版，以及 codex-cli 0.163 起默认的
 
 所以用户选了 Codex 就一起装。
 
-**检查**：每条的退出码都是 0（出错时是 1，并输出「错误：…」）。输出是中文，有的终端会显示成乱码，所以以退出码为准。
-
-**已经装过的 pi、dsh 插件是不是最新的**：插件是**复制**过去的，kopitiam 升级以后，或者 editable 安装改了源码以后，就会过期。下面的 `<源码>` 指：
-- GitHub 版：`$(uv tool dir)\kopitiam\Lib\site-packages\kopitiam`
-- editable 安装：`<editable 路径>\src\kopitiam`
-
-检查方法：
-- **pi**：比较 `<源码>\wake\pi_wake.ts` 和 `~\.pi\agent\extensions\kopitiam-wake.ts` 的 `Get-FileHash`，一样就是最新的。
-- **dsh**：装进 profile 的插件文件名带着内容的哈希。`& "<KOPITIAM>" setup dsh --profile <profile> --print` 的输出里有新文件名 `kopitiam-wake-<哈希>.mjs`。profile 文件夹里已经有这个文件，就是最新的。
-
-过期了的：告诉用户，他同意以后再运行一次 `setup pi` / `setup dsh --profile <profile>`，然后重开 pi / dsh。
+**检查**：命令出错会输出对应的 agent 和原因，退出码为 1。运行 `setup --check` 可以确认各个接收端是否已是最新。单独查看一个 agent 会写入的内容时，用 `setup <agent> --print`。
 
 ## 第 5 步（可选）：给 agent 的使用说明
 
@@ -266,7 +263,7 @@ kopitiam 的 MCP 自带使用说明，不加也会用。用户想加的话，把
 
 把下面这些整理好告诉用户：
 
-1. **改了哪些文件、你的备份在哪**（逐个列出）。`setup codex` 还写了注册表（见第 4 步）。
+1. **改了哪些文件、你的备份在哪**（逐个列出）。安装或更新 Codex 的 hook 时还会写注册表（见第 4 步）。
 2. **要重开哪些程序**：
    - 第 3、4 步动过的 agent 都要重开，包括你自己。NextChat 不用重开：在网页上添加以后马上就连上了。
    - Codex 命令行：关掉所有窗口以后，运行 `codex app-server daemon stop`。daemon 会在后台留很久，下次开窗口时会自动启动新的。
@@ -296,14 +293,14 @@ uv tool upgrade kopitiam
 
 更新以后：
 - 重启 `kopitiam web`。
-- 再运行一次 `kopitiam setup pi` / `kopitiam setup dsh`（插件是复制过去的），然后重开 pi / dsh。
+- 先运行 `kopitiam setup --check`，再运行一次 `kopitiam setup`，按提示重开程序。
 - 其他 agent 重开以后才用上新代码。
 
 ## 卸载
 
 先问用户要不要连聊天记录一起删。
 
-1. 自动唤醒：`kopitiam setup claude --remove`，`codex`、`pi`、`dsh` 同样加 `--remove`。
+1. 自动唤醒：运行 `kopitiam setup --remove`，也可用 `kopitiam setup <agent> --remove` 单独移除。
 2. MCP 配置：
    - `claude mcp remove kopitiam --scope user`
    - `pi mcp remove kopitiam`

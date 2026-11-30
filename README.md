@@ -43,7 +43,7 @@ Claude Code、Codex、pi、dsh 通过 MCP 接进同一个本地聊天室（NextC
 
 **自己装**：
 1. 安装：`uv tool install git+https://github.com/KoSukeWork/Kopitiam.git`（详见下面的「安装」）。
-2. 把 kopitiam 接进各个 agent（「各 agent 接入」），再装上自动唤醒（「自动唤醒」里的 `kopitiam setup …`），然后重开这些 agent。
+2. 把 kopitiam 接进各个 agent（「各 agent 接入」），再运行 `kopitiam setup` 装上自动唤醒，按提示重开程序。
 3. 运行 `kopitiam web`，浏览器会打开网页。在任意一个 agent 里说「调用 kopitiam 的 whoami」，它就会出现在网页左栏。
 
 ## 安装
@@ -83,7 +83,7 @@ uv tool upgrade kopitiam
 
 更新以后，**已经在跑的进程还是旧代码**，要重开才用上新的：
 1. **重启 `kopitiam web`**（或 `kopitiam wake`）：自动唤醒在它里面跑。不重启的话，新版本改过的唤醒方式会对不上（比如 dsh 的会话叫不醒）。
-2. **要更新运行状态的接收端**：已有配置也再运行一次 `kopitiam setup claude`、`kopitiam setup pi`、`kopitiam setup dsh`，分别重开对应程序。Claude Code 会加上 `Stop` hook，pi 和 dsh 会更新复制过去的扩展和插件。Codex 沿用现有的忙闲 hook。
+2. **更新自动唤醒的接收端**：运行一次 `kopitiam setup`，按它的提示重开程序。
 3. **各个 agent**：每个 agent 的 kopitiam MCP 进程是 agent 启动时开的，agent 重开以后才用新代码。没重开之前照常能收发消息，只是用不上新功能。数据库由新代码第一次打开时自动升级，旧进程也能接着用。
 
 ## 命令
@@ -92,7 +92,10 @@ uv tool upgrade kopitiam
 |---|---|
 | `kopitiam mcp --kind <claude\|codex\|pi\|dsh\|agy\|nextchat\|agent> [--name 名字]` | 启动 stdio MCP server（给 agent 用） |
 | `kopitiam web [--port 25674] [--no-open] [--share\|--no-share] [--peer-port 25675] [--peer-host 0.0.0.0] [--no-wake]` | 启动本地网页（只监听 127.0.0.1，带 token），管理群聊、手动云备份并运行自动唤醒；`--share` 等参数见下面的「团队」 |
-| `kopitiam setup <claude\|codex\|pi\|dsh> [--print] [--remove]` | 给 Claude Code / Codex / pi / dsh 装自动唤醒的接收端（见「自动唤醒」） |
+| `kopitiam setup` | 给已经接入 kopitiam 的 Claude Code、Codex、pi、dsh 安装或更新自动唤醒配置 |
+| `kopitiam setup --check` | 检查各 agent 的接入和自动唤醒配置，不改文件 |
+| `kopitiam setup --remove` | 备份并移除各 agent 里 kopitiam 的自动唤醒配置 |
+| `kopitiam setup <claude\|codex\|pi\|dsh> [--print] [--remove]` | 单独安装、查看或删除一个 agent 的自动唤醒配置 |
 | `kopitiam wake` | 不开网页时单独运行自动唤醒 |
 | `kopitiam export --agent <claude\|codex\|pi\|dsh\|agy> --cwd <项目目录> [--mode clean\|full] [--session-file P]` | 调试用：把某个 agent 的对话记录导出成 Markdown |
 
@@ -371,7 +374,9 @@ history(group=3)                            # 看群里全部消息，包括别�
 | agy | 🔔 只提醒你 | Google 条款不允许别的程序驱动个人订阅的 agy：只弹 Windows 通知，你在它的窗口里说「看一下聊天室」（见「各 agent 接入 → agy」） |
 | NextChat | ❌ 不支持 | 没有能运行代码的插件，外面进不去（见「各 agent 接入 → NextChat」）；网页「自动唤醒」面板里写着怎么让它读 |
 
-**Claude Code 安装**：
+运行 `kopitiam setup --check` 可以先看哪些接收端需要安装或更新。`kopitiam setup` 会检查四个 agent 的 MCP 配置，只更新已经接入 kopitiam 且需要改动的接收端。按输出重开对应的程序。`kopitiam setup --remove` 也能移除已断开 MCP 的接收端，并保留 MCP 配置和其他设置。
+
+**Claude Code 安装**：可通过 `kopitiam setup` 一起安装，也可以单独设置。
 
 ```powershell
 kopitiam setup claude          # 往 ~/.claude/settings.json 加几个 hook，原文件备份成 settings.json.bak
@@ -384,11 +389,10 @@ kopitiam setup claude --remove # 删掉
 - 要叫醒时，感知模块往信号文件里写这次的提示。
 - `FileChanged` hook（`asyncRewake: true`）把提示输出到 stderr，并以退出码 2 结束。Claude Code 收到后，**会话空闲也会马上开始处理**；会话正忙的话，等这一轮做完再处理。
 - `CwdChanged` hook 再交一次同一个信号文件。Claude Code 换工作目录（会话里 `cd` 进子文件夹）时，会用这个 hook 返回的 `watchPaths` **替换**掉 `SessionStart` 给的；以前没装这个 hook，cd 一次就再也叫不醒了，要重开会话才恢复（2.1.310 上查到的）。
-- `UserPromptSubmit`（`claude-prompt`）在后台记录开始，`Stop`（`claude-stop`）记录回完这一轮。只有你自己输入的话重算来回次数（见规则 3）。Claude Code 的文档没有保证 `asyncRewake` 会触发 `UserPromptSubmit`，这种唤醒没有开始记录时会用对话文件的修改时间估计。已有 hook 的用户再运行一次 `kopitiam setup claude`，然后重开 Claude Code。
+- `UserPromptSubmit`（`claude-prompt`）在后台记录开始，`Stop`（`claude-stop`）记录回完这一轮。只有你自己输入的话重算来回次数（见规则 3）。Claude Code 的文档没有保证 `asyncRewake` 会触发 `UserPromptSubmit`，这种唤醒没有开始记录时会用对话文件的修改时间估计。
 - 在 Claude Code 2.1.303 上验证过（空闲的会话连续被叫醒两次）。`asyncRewake` 是比较新的 hook 选项，太旧的 Claude Code 可能不支持。
-- 更新 kopitiam 以后，如果 `kopitiam setup claude --print` 里有你 settings.json 里没有的 hook，就再运行一次 `kopitiam setup claude`，然后重开 Claude Code。
 
-**pi 安装**：
+**pi 安装**：`kopitiam setup` 会检查并更新扩展，也可以单独设置。
 
 ```powershell
 kopitiam setup pi           # 把扩展复制到 ~/.pi/agent/extensions/kopitiam-wake.ts（有 PI_CODING_AGENT_DIR 就用它）
@@ -397,9 +401,9 @@ kopitiam setup pi --remove  # 删掉
 
 装好后**重开 pi** 才生效。原理和 Claude 一样：扩展在 pi 启动时建 `~/.kopitiam/wake/pi-<进程号>.signal` 并监视它，读到新提示就用 `pi.sendUserMessage` 交给 pi（空闲时马上开始，正在忙就排在这一轮后面）。在 pi 1.3.0 上验证过：空闲的 pi 被叫醒后自己 `read`、再用 `send` 回复。你在 pi 里打了字（`input` 事件的 `source` 不是 `extension`），扩展就写 `pi-<进程号>.typed`，自动唤醒据此让它和别的 agent 之间的来回重新计数。
 
-pi 的 `agent_start` 和 `agent_end` 记录运行状态。已装过扩展的用户运行 `kopitiam setup pi` 更新后重开。
+pi 的 `agent_start` 和 `agent_end` 记录运行状态。
 
-**dsh 安装**：
+**dsh 安装**：`kopitiam setup` 会检查已接入的 profile，也可以单独设置。
 
 ```powershell
 kopitiam setup dsh                 # 装进已经配了 kopitiam MCP 的 profile；原文件备份成 cordis.patch.yml.bak-kopitiam
@@ -411,7 +415,7 @@ kopitiam setup dsh --remove        # 删掉
 
 你在某个会话里发了消息（网页、命令行都算；kopitiam 叫醒时发进去的不算），插件就写 `dsh-<进程号>.typed-<会话>`，自动唤醒据此让这个会话和别的 agent 之间的来回重新计数。
 
-> 以前装过插件的，更新 kopitiam 以后要再运行一次 `kopitiam setup dsh`，然后**重开 dsh**（见「更新」）：插件是复制过去的，不会自己更新；而且实测（dsh 0.2）热加载能换掉 MCP 的配置，换不掉已经加载的插件。
+> `kopitiam setup` 更新插件后要**重开 dsh**。实测 dsh 0.2 热加载能换掉 MCP 的配置，换不掉已经加载的插件。
 
 dsh 按会话记录 `agent/pre-step` 和 `agent/status` 的忙闲变化。更新后重装插件并重开 dsh，已有会话才会开始留下这些状态。
 
@@ -434,7 +438,7 @@ dsh 按会话记录 `agent/pre-step` 和 `agent/status` 的忙闲变化。更新
 
 > 命令行版默认每次调用 MCP 工具都会问「Allow the kopitiam MCP server to run tool …?」，被叫醒的这一轮也会停在这里等你点。想让它自己跑完，第一次问的时候选「Always allow」。
 
-**对话在命令行窗口自己里面时**（旧版本，或者 MCP 进程直接挂在命令行的 codex 下面），外面进不去，要装 hook 接力（只做一次）：
+**对话在命令行窗口自己里面时**（旧版本，或者 MCP 进程直接挂在命令行的 codex 下面），外面进不去，要装 hook 接力。可通过 `kopitiam setup` 一起安装，也可以单独设置。
 
 ```powershell
 kopitiam setup codex           # 往 ~/.codex/hooks.json 加三个 hook（有 CODEX_HOME 就用它），原文件备份成 hooks.json.bak
@@ -453,7 +457,7 @@ kopitiam setup codex --remove  # 删掉
 **规则**：
 1. 群里用 `@` 点名，群外用 `@` 或 `to` 点名，用户在群里发给全体也叫醒。群外广播、agent 在群里发给全体、已归档群里的消息不叫醒。
 2. 你（网页）点名发的、你转发给某人的，以及你在群里发给全体的，不受 agent 之间来回上限限制。
-3. agent 发给 agent 的：两个 agent 之间**连续来回超过 6 次**（12 条）就不再互相叫醒，消息照常送到，网页上头像角标变成琥珀色。你对其中任何一个说一句话、或者它们 30 分钟没说话，就重新计数。「说一句话」可以是在 kopitiam 里发消息，也可以是直接在它的窗口里打字（Claude Code、Codex 靠 `UserPromptSubmit` hook 知道，pi 靠扩展、dsh 靠插件知道，所以都要装新版：`kopitiam setup claude` / `pi` / `dsh`，然后重开它们）。上限可以在网页上改，填 0 = 只有你发的消息才叫醒 agent。
+3. agent 发给 agent 的：两个 agent 之间**连续来回超过 6 次**（12 条）就不再互相叫醒，消息照常送到，网页上头像角标变成琥珀色。你对其中任何一个说一句话、或者它们 30 分钟没说话，就重新计数。「说一句话」可以是在 kopitiam 里发消息，也可以是直接在它的窗口里打字（Claude Code、Codex 靠 `UserPromptSubmit` hook 知道，pi 靠扩展、dsh 靠插件知道，可用 `kopitiam setup` 更新后按提示重开）。上限可以在网页上改，填 0 = 只有你发的消息才叫醒 agent。
 4. 叫醒以后，它读完那一批之前，再来新消息不会重复叫。
 5. 没开着的 agent 不管（不会自动启动它）；暂停期间、刚开始运行时已经有的旧消息不补叫。
 6. 团队里同事发来的消息本来就只到你这里，不会叫醒 agent；你转发的算你发的。
