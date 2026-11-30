@@ -1010,6 +1010,36 @@ def test_queue_refuses_unknown_format(codex_queue, home, monkeypatch):
     assert not (home / "nowhere").exists()  # 不会替 Codex 建文件
 
 
+def test_manual_codex_request_gets_a_new_queue_entry_and_link(codex_room, codex_queue, monkeypatch):
+    from kopitiam.wake import board
+
+    aid, adapter = codex_room
+    monkeypatch.setattr(adapter, "hosted_by_desktop", lambda pid: True)
+    links = []
+    monkeypatch.setattr(adapter, "_open_link", links.append)
+    mid = _send(db.user_id(), "codex", "请看一下")
+    original, = service.run_once()
+    db.set_meta("wake_alive", str(time.time()))
+    detector.set_paused(True)
+    path = adapter._pending_path(aid)
+
+    def age_pending():
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        obj["at"] = time.time() - adapter.WAKE_LINK_AFTER - 1
+        path.write_text(json.dumps(obj), encoding="utf-8")
+
+    age_pending()
+    adapter.remind_manual()
+    assert links == []
+    board.request_wake("codex", db.user_id())
+    manual, = service.run_once()
+    assert original[0].wake_id != manual[0].wake_id and manual[0].message_ids == [mid]
+    assert len(_queue_rows(codex_queue)) == 2
+    age_pending()
+    adapter.remind_manual()
+    assert links == ["codex://threads/wake/thread-1"]
+
+
 def test_desktop_wake_queues_then_links_then_reminds(codex_room, codex_queue, toasts, monkeypatch):
     import sqlite3
 

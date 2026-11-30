@@ -22,7 +22,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import backup, db, peer
 from .config import FILE_MAX, PEER_PORT, WEB_PORT, files_dir, safe
 from .db import Chat
-from .wake import detector
+from .wake import board, detector
 from .wake import service as wake_service
 from .wake.service import WakeService
 
@@ -241,9 +241,18 @@ class _Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "bad after"}, 400)
             chat = Chat()
             msgs = self._with_urls(chat.messages_after(after, 200))
+            wake = wake_service.overview()
+            needs_you = 0 if self.server.backup.read_only else board.snapshot(include_agents=False, wake=wake)["needs_you"]
             return self._json({"agents": chat.agents_brief(), "messages": msgs,
                                "restart_required": self.server.backup.read_only,
-                               "groups": chat.groups_brief(), "deliveries": chat.delivery_updates(), "wake": wake_service.overview()})
+                               "groups": chat.groups_brief(), "deliveries": chat.delivery_updates(), "wake": wake,
+                               "needs_you": needs_you})
+        if u.path == "/api/board":
+            if not self._token_header_ok():
+                return self._deny()
+            if self.server.backup.read_only:
+                return self._json({"ok": False, "message": backup.READ_ONLY}, 503)
+            return self._json(board.snapshot())
         if u.path == "/api/team":
             if not self._token_header_ok():
                 return self._deny()
@@ -390,7 +399,12 @@ class _Handler(BaseHTTPRequestHandler):
         detector.set_enabled(row["id"], bool(data.get("enabled")))
         return wake_service.overview()
 
+    def _w_board(self, data: dict) -> dict:
+        board.request_wake(data.get("name"), self.user_id_value)
+        return {"message": "已提交叫醒请求"}
+
     _WAKE_POSTS = {
+        "/api/board/wake": _w_board,
         "/api/wake/pause": _w_pause,
         "/api/wake/rounds": _w_rounds,
         "/api/wake/agent": _w_agent,

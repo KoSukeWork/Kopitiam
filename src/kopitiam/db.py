@@ -40,7 +40,7 @@ from .config import (
 )
 
 # 12：曾用于 agy 托管（acp_sessions 表），已撤回；版本号不回退，免得 12 版做的备份恢复时被当成「更新版本」拒绝
-SCHEMA_VERSION = "12"  # 12：撤回 agy 托管；11：群聊；10：wake_state.user_at
+SCHEMA_VERSION = "13"  # 13：一览的手动叫醒请求和唤醒结果位置
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -133,11 +133,12 @@ CREATE TABLE IF NOT EXISTS group_seen(group_id INTEGER PRIMARY KEY REFERENCES gr
 #   不在 who 里列出、不叫醒、桌面版重开时不接上；消息照常保存。它自己再用 kopitiam（认领身份、调用工具）就自动恢复。
 # agents.trashed_at：移进回收站的时间（空 = 不在回收站）。和归档一样不显示、不叫醒；过了 TRASH_KEEP 连同它的消息
 #   一起删除（purge_stale）。这期间消息照常显示，可以恢复；它自己再用 kopitiam 也会自动恢复。
-# wake_state：自动唤醒的进度（只有感知模块读写，见 wake/detector.py）。seen_upto = 这个 id 及以前的消息
+# wake_state：自动唤醒的进度（见 wake/detector.py）。seen_upto = 这个 id 及以前的消息
 #   已经判断过要不要叫醒；woken_upto = 最近一次叫醒时包含的最大消息 id（agent 读到这里之前不重复叫）；
 #   woken_pid = 那次叫醒交给的 agent 进程（agent 换了进程，说明那次多半没送到，可以再叫）；
 #   note = 最近一次的结果，给网页显示；enabled = 用户在网页上关掉某个 agent 的自动唤醒时为 0；
 #   user_at = 用户最近一次直接在这个 agent 的窗口里发消息的时间（是不是用户发的由适配器判断，见 detector.user_spoke）。
+#   manual_id = 网页提交、感知线程消费的手动叫醒编号后缀；note_upto = 最近结果关联的消息 id。
 
 
 class _Fail(Exception):
@@ -183,7 +184,8 @@ def init_db() -> None:
                                     ("agents", "archived_at", "TEXT"), ("agents", "trashed_at", "TEXT"),
                                     ("agents", "title", "TEXT"), ("wake_state", "user_at", "REAL"),
                                     ("messages", "group_id", "INTEGER"), ("messages", "to_all", "INTEGER"),
-                                    ("agents", "last_group", "INTEGER")):
+                                    ("agents", "last_group", "INTEGER"), ("wake_state", "manual_id", "TEXT"),
+                                    ("wake_state", "note_upto", "INTEGER")):
                 if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
                     try:
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")

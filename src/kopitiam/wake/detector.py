@@ -34,11 +34,13 @@ class WakeCall:
     text: str = field(default="")
     thread_id: str | None = None  # 要叫醒的对话（只有 Codex 有，见 agents.thread_id）
     host: str | None = None  # 托管它的是哪一类进程（见 agents.host）
+    manual_id: str | None = None
 
     @property
     def wake_id(self) -> str:
         """这一次叫醒的唯一编号，适配器那边用来去重（同一次叫醒只生效一次）。"""
-        return f"{self.agent_id}-{max(self.message_ids)}"
+        prefix = f"{self.agent_id}-{max(self.message_ids)}"
+        return f"{prefix}-m{self.manual_id}" if self.manual_id else prefix
 
 
 def paused() -> bool:
@@ -100,6 +102,24 @@ def _targets(to_ids: str) -> list[int]:
     return db.Chat._targets(to_ids)
 
 
+def unread_rows(c, start: int, *, include_broadcasts: bool = False):
+    # 群外广播没有收件人。只查点名时跳过，不需要将历史广播带到 Python。
+    broadcasts = "" if include_broadcasts else " AND m.to_ids <> '[]'"
+    return c.execute(
+        "SELECT m.id, m.sender_id, m.to_ids, m.created_at, m.group_id, m.to_all,"
+        " g.title AS group_title, g.archived_at AS group_archived FROM messages m"
+        f" LEFT JOIN groups g ON g.id=m.group_id WHERE m.id > ?{broadcasts} ORDER BY m.id", (start,),
+    )
+
+
+def mention_targets(message, user: int) -> list[int]:
+    """感知和一览共用：只算点名、用户群发，排除已归档群及发给自己。"""
+    if message["group_archived"] or (message["group_id"] is not None and message["to_all"]
+                                    and message["sender_id"] != user):
+        return []
+    return [aid for aid in _targets(message["to_ids"]) if aid != message["sender_id"]]
+
+
 def _ts(iso: str) -> float:
     try:
         return datetime.fromisoformat(iso).timestamp()
@@ -139,7 +159,8 @@ def chain_len(c, a: int, b: int, upto: int, user: int, idle: float = WAKE_CHAIN_
     return n
 
 
-def scan(check: Callable[[dict], str | None]) -> list[WakeCall]:
+def scan(check: Callable[[dict], str | None],
+         manual_check: Callable[[dict], str | None] | None = None) -> list[WakeCall]:
     """一轮感知。返回这一轮要叫醒的 agent，并在库里记下（同一批不会再叫第二次）。
 
     check(agent) 由适配器提供：能叫醒返回 None，叫不醒返回原因（记在 note 里给网页显示）。
@@ -156,7 +177,7 @@ def scan(check: Callable[[dict], str | None]) -> list[WakeCall]:
             names = {r["id"]: r["name"] for r in c.execute("SELECT id, name FROM agents")}
             agents = c.execute(
                 "SELECT a.*, w.agent_id AS w_id, w.enabled, w.seen_upto, w.woken_upto, w.woken_pid, w.woken_at,"
-                " w.user_at FROM agents a LEFT JOIN wake_state w ON w.agent_id = a.id"
+                " w.user_at, w.manual_id FROM agents a LEFT JOIN wake_state w ON w.agent_id = a.id"
                 " WHERE a.kind NOT IN ('human', 'remote')"
             ).fetchall()
             spoke = {a["id"]: a["user_at"] or 0.0 for a in agents}
@@ -165,46 +186,44 @@ def scan(check: Callable[[dict], str | None]) -> list[WakeCall]:
                     # 第一次见到：从现在开始算，以前的消息不补叫
                     c.execute("INSERT INTO wake_state(agent_id, seen_upto) VALUES(?, ?)", (a["id"], top))
                     continue
+                manual = a["manual_id"]
+                if manual:
+                    c.execute("UPDATE wake_state SET manual_id=NULL WHERE agent_id=?", (a["id"],))
                 unread = a["woken_upto"] > a["last_read"]  # 上次叫醒的那一批还没读
                 # 那次多半没送到：agent 换了进程（重开过），或者过了 WAKE_RETRY 还没读。
                 # 从没读的地方重新交一次；接收端按叫醒编号去重，真送到过的不会重复。
                 redo = unread and (a["woken_pid"] != a["pid"]
                                    or time.time() - (a["woken_at"] or time.time()) >= WAKE_RETRY)
-                start = a["last_read"] if redo else max(a["seen_upto"], a["last_read"])
+                start = a["last_read"] if manual or redo else max(a["seen_upto"], a["last_read"])
                 if start >= top:
                     continue
-                c.execute("UPDATE wake_state SET seen_upto=? WHERE agent_id=?", (top, a["id"]))
-                if stop or not a["enabled"] or a["archived_at"] or a["trashed_at"] or not db.is_online(a):
+                c.execute("UPDATE wake_state SET seen_upto=MAX(seen_upto, ?) WHERE agent_id=?", (top, a["id"]))
+                if a["archived_at"] or a["trashed_at"] or not db.is_online(a) or (not manual and (stop or not a["enabled"])):
                     continue  # 这期间的消息以后也不补叫（归档的、在回收站里的也不叫）
-                rows = c.execute(
-                    "SELECT m.*, g.title AS group_title, g.archived_at AS group_archived FROM messages m"
-                    " LEFT JOIN groups g ON g.id=m.group_id WHERE m.id > ? AND m.sender_id <> ? ORDER BY m.id",
-                    (start, a["id"]),
-                ).fetchall()
-                pending = [r for r in rows if a["id"] in _targets(r["to_ids"])
-                           and not r["group_archived"]
-                           and not (r["group_id"] is not None and r["to_all"] and r["sender_id"] != user)]
+                pending = [r for r in unread_rows(c, start) if a["id"] in mention_targets(r, user)]
                 if not pending:
                     continue
                 ok = [r for r in pending
-                      if r["sender_id"] == user
+                      if manual or r["sender_id"] == user
                       or chain_len(c, a["id"], r["sender_id"], r["id"], user,
                                    since=max(spoke[a["id"]], spoke.get(r["sender_id"], 0.0))) <= 2 * limit]
                 if not ok:
                     who = "、".join(dict.fromkeys(names.get(r["sender_id"], "?") for r in pending))
                     note = (f"和 {who} 连续来回超过 {limit} 次，没有叫醒（你说一句话就重新计数）" if limit
                             else f"{who} 发来的没有叫醒（来回上限是 0：只有你发的消息才叫醒 agent）")
-                    c.execute("UPDATE wake_state SET note=? WHERE agent_id=?", (note, a["id"]))
+                    c.execute("UPDATE wake_state SET note=?, note_upto=? WHERE agent_id=?",
+                              (note, pending[-1]["id"], a["id"]))
                     continue
-                if unread and not redo:
+                if unread and not (manual or redo):
                     continue  # 上次叫醒的那一批还没读，不重复叫
-                why = check(dict(a))
+                why = (manual_check or check)(dict(a)) if manual else check(dict(a))
                 if why:
-                    c.execute("UPDATE wake_state SET note=? WHERE agent_id=?", (why, a["id"]))
+                    c.execute("UPDATE wake_state SET note=?, note_upto=? WHERE agent_id=?",
+                              (why, ok[-1]["id"], a["id"]))
                     continue
                 senders = list(dict.fromkeys(names.get(r["sender_id"], "?") for r in ok))
                 call = WakeCall(a["id"], a["name"], a["kind"], a["pid"], [r["id"] for r in ok], senders,
-                                prev_woken_upto=a["woken_upto"], thread_id=a["thread_id"], host=a["host"])
+                                prev_woken_upto=a["woken_upto"], thread_id=a["thread_id"], host=a["host"], manual_id=manual)
                 rooms = {}
                 for r in ok:
                     gid = r["group_id"]
@@ -214,8 +233,8 @@ def scan(check: Callable[[dict], str | None]) -> list[WakeCall]:
                     if sender not in room["senders"]:
                         room["senders"].append(sender)
                 call.text = wake_text(senders, len(ok), rooms)
-                c.execute("UPDATE wake_state SET woken_upto=?, woken_pid=? WHERE agent_id=?",
-                          (max(call.message_ids), a["pid"], a["id"]))
+                c.execute("UPDATE wake_state SET woken_upto=?, woken_pid=?, woken_at=?, note=NULL, note_upto=NULL"
+                          " WHERE agent_id=?", (max(call.message_ids), a["pid"], time.time(), a["id"]))
                 calls.append(call)
             c.execute("COMMIT")
         except BaseException:
@@ -231,12 +250,13 @@ def record(call: WakeCall, error: str | None, note: str | None = None) -> None:
     """
     with closing(db.connect()) as c:
         if error:
-            c.execute("UPDATE wake_state SET woken_upto=?, note=? WHERE agent_id=? AND woken_upto=?",
-                      (call.prev_woken_upto, f"叫醒失败：{error}", call.agent_id, max(call.message_ids)))
+            c.execute("UPDATE wake_state SET woken_upto=?, note=?, note_upto=? WHERE agent_id=? AND woken_upto=?",
+                      (call.prev_woken_upto, f"叫醒失败：{error}", max(call.message_ids), call.agent_id, max(call.message_ids)))
         else:
             what = f"{'、'.join(call.senders)} 的 {len(call.message_ids)} 条"
-            c.execute("UPDATE wake_state SET woken_at=?, note=? WHERE agent_id=?",
-                      (time.time(), f"{note}（{what}）" if note else f"已叫醒（{what}）", call.agent_id))
+            c.execute("UPDATE wake_state SET woken_at=?, note=?, note_upto=? WHERE agent_id=? AND woken_upto=?",
+                      (time.time(), f"{note}（{what}）" if note else f"已叫醒（{what}）", max(call.message_ids),
+                       call.agent_id, max(call.message_ids)))
 
 
 def set_enabled(agent_id: int, value: bool) -> None:

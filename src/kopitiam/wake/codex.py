@@ -226,6 +226,17 @@ def hint(agent: dict) -> str | None:
     return "对话在命令行窗口自己里面：忙的时候收到，这一轮做完接着读；闲着的时候叫不醒（Codex 的限制）"
 
 
+def manual_block(agent: dict, state: dict | None) -> str | None:
+    return None if state and state["busy"] is True else hint(agent)
+
+
+def open_link(agent: dict) -> str | None:
+    from urllib.parse import quote
+
+    thread = agent.get("thread_id")
+    return f"codex://threads/{quote(thread, safe='')}" if thread else None
+
+
 def wake(call) -> str | None:
     if _on_daemon({"host": call.host, "pid": call.pid}):
         exe = _queue_exe(call.pid)
@@ -246,7 +257,7 @@ def wake(call) -> str | None:
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(json.dumps({"id": call.wake_id, "thread": call.thread_id, "pid": call.pid,
                                      "name": call.name, "senders": call.senders,
-                                     "count": len(call.message_ids), "at": time.time()},
+                                     "count": len(call.message_ids), "at": time.time(), "manual": bool(call.manual_id)},
                                     ensure_ascii=False), encoding="utf-8")
             return None
     signals.write("codex", call, thread=call.thread_id)
@@ -271,7 +282,11 @@ def remind() -> None:
     _remind_handoffs()
 
 
-def _remind_queued() -> None:
+def remind_manual() -> None:
+    _remind_queued(manual_only=True)
+
+
+def _remind_queued(*, manual_only: bool = False) -> None:
     import psutil
 
     for f in (wake_dir() / "codex-queue").glob("*.json"):
@@ -280,6 +295,8 @@ def _remind_queued() -> None:
             thread, wake_id, pid = obj["thread"], obj["id"], obj["pid"]
         except (OSError, ValueError, KeyError, TypeError):
             f.unlink(missing_ok=True)
+            continue
+        if manual_only and not obj.get("manual"):
             continue
         tag = f"codex-{f.stem}"
         try:
@@ -374,14 +391,19 @@ def _set_busy(thread: str | None, busy: bool) -> None:
 
 def _busy(thread: str) -> bool | None:
     """True = 正在一轮里；False = 闲着；None = 不知道（没装新版 hook，或者「正在忙」记得太久不可信）。"""
+    return activity({"thread_id": thread})["busy"]
+
+
+def activity(agent: dict) -> dict:
+    thread = agent.get("thread_id")
     try:
-        st = json.loads(_state_path(thread).read_text(encoding="utf-8"))
-        busy, at = bool(st["busy"]), float(st["at"])
+        state = json.loads(_state_path(thread).read_text(encoding="utf-8")) if thread else {}
+        busy, at = bool(state["busy"]), float(state["at"])
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        busy = at = None
     if busy and time.time() - at > STATE_STALE:
-        return None
-    return busy
+        busy = at = None
+    return {"busy": busy, "since": at, "source": "hook"}
 
 
 # ---- hook（Codex 那边调用） ----

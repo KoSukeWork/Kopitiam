@@ -328,4 +328,19 @@ def test_upgrade_drops_withdrawn_acp_sessions_table(home):
     with db._conn() as c:
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name='acp_sessions'").fetchone() is None
         c.execute("DELETE FROM agents WHERE id=?", (agent,))
-    assert db.get_meta("schema_version") == "12"  # 版本号不回退
+    assert db.get_meta("schema_version") == "13"
+
+
+def test_v12_wake_progress_survives_board_migration(home):
+    agent = db.claim("claude", cwd=str(home), name="waiting", pid=os.getpid())
+    with db._conn() as c:
+        c.execute("ALTER TABLE wake_state DROP COLUMN manual_id")
+        c.execute("ALTER TABLE wake_state DROP COLUMN note_upto")
+        c.execute("UPDATE meta SET value='12' WHERE key='schema_version'")
+        c.execute("INSERT INTO wake_state(agent_id, seen_upto, woken_upto, enabled) VALUES(?, 23, 20, 0)", (agent,))
+    db.init_db()
+    with db._conn() as c:
+        row = c.execute("SELECT * FROM wake_state WHERE agent_id=?", (agent,)).fetchone()
+    assert (row["seen_upto"], row["woken_upto"], row["enabled"]) == (23, 20, 0)
+    assert row["manual_id"] is None and row["note_upto"] is None
+    assert db.get_meta("schema_version") == "13"

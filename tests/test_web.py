@@ -50,7 +50,8 @@ def _post(url: str, body: bytes, headers: dict | None = None):
 
 
 @pytest.mark.parametrize("path, method", [("/api/groups", "POST"), ("/api/group", "POST"),
-    ("/api/seen", "POST"), ("/api/send", "POST"), ("/api/messages?group=1", "GET")])
+    ("/api/seen", "POST"), ("/api/send", "POST"), ("/api/messages?group=1", "GET"),
+    ("/api/board", "GET"), ("/api/board/wake", "POST")])
 def test_group_endpoints_require_token(server, path, method):
     srv, token, _ = server
     if method == "POST":
@@ -58,6 +59,49 @@ def test_group_endpoints_require_token(server, path, method):
     else:
         code, _ = _get(_base(srv) + path)
     assert code == 403
+
+
+def test_board_http_count_and_manual_request(server, home):
+    import os
+    import time
+    from kopitiam.wake import claude, detector, service
+
+    srv, token, _ = server
+    base = _base(srv)
+    headers = {"X-Token": token}
+    db.claim("claude", cwd=str(home), name="api", pid=os.getpid())
+    claude.hook_start({"CLAUDE_PID": str(os.getpid())})
+    db.Chat().send(db.user_id(), "@api hello")
+    request = b'{"name":"api"}'
+    _, body = _post(base + "/api/board/wake", request, headers)
+    assert "自动唤醒没在运行" in json.loads(body)["message"]
+    _, body = _get(base + "/api/state", headers)
+    summary = json.loads(body)
+    assert summary["needs_you"] == 1 and "board" not in summary
+    db.set_meta("wake_alive", str(time.time()))
+    detector.set_paused(True)
+    _, body = _post(base + "/api/board/wake", request, headers)
+    assert json.loads(body)["ok"]
+    assert claude.signal_path(os.getpid()).read_text() == ""
+    _, body = _get(base + "/api/board", headers)
+    item, = json.loads(body)["agents"]
+    assert item["status"] == "disabled" and item["wake_pending"]
+    call, = service.run_once()
+    assert call[0].name == "api" and call[1] is None
+
+
+def test_board_waits_for_restart_after_old_backup_restore(server):
+    srv, token, _ = server
+    base = _base(srv)
+    headers = {"X-Token": token}
+    srv.backup.read_only = True
+    with db._conn() as c:
+        c.execute("ALTER TABLE wake_state DROP COLUMN manual_id")
+        c.execute("ALTER TABLE wake_state DROP COLUMN note_upto")
+    status, body = _get(base + "/api/state", headers)
+    assert status == 200 and json.loads(body)["restart_required"]
+    assert _get(base + "/api/board", headers)[0] == 503
+    assert _post(base + "/api/board/wake", b'{"name":"api"}', headers)[0] == 503
 
 
 def test_group_web_lifecycle(server, home):

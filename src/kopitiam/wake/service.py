@@ -29,6 +29,32 @@ def check(agent: dict) -> str | None:
     return mod.check(agent)
 
 
+def activity(agent: dict) -> dict | None:
+    probe = getattr(ADAPTERS.get(agent["kind"]), "activity", None)
+    return probe(agent) if probe else None
+
+
+def manual_reason(agent: dict, *, wake: dict | None = None, activity_state: dict | None = None) -> str | None:
+    """手动请求也只交给确实能接收的适配器。"""
+    mod = ADAPTERS.get(agent["kind"])
+    if getattr(mod, "NOTIFY_ONLY", False):
+        return mod.hint(agent)
+    reason = wake["reason"] if wake is not None else check(agent)
+    if reason:
+        return reason
+    manual_block = getattr(mod, "manual_block", None)
+    if manual_block:
+        return manual_block(agent, activity_state if activity_state is not None else activity(agent))
+    return None
+
+
+def is_running() -> bool:
+    try:
+        return time.time() - float(db.get_meta("wake_alive") or 0) < 3 * HEARTBEAT
+    except ValueError:
+        return False
+
+
 def run_once() -> list[tuple[WakeCall, str | None]]:
     """感知一轮并叫醒；返回 [(叫醒了谁, 失败原因或 None)]。"""
     for mod in ADAPTERS.values():
@@ -38,7 +64,7 @@ def run_once() -> list[tuple[WakeCall, str | None]]:
             except Exception:  # NOTE: 记不下「用户打了字」不能挡住这一轮叫醒
                 pass
     results = []
-    for call in detector.scan(check):
+    for call in detector.scan(check, manual_reason):
         note = err = None
         try:
             note = ADAPTERS[call.kind].wake(call)
@@ -51,10 +77,7 @@ def run_once() -> list[tuple[WakeCall, str | None]]:
 
 def overview() -> dict:
     """网页用：在不在运行、总开关、来回上限，以及每个开着的 agent 能不能叫醒。"""
-    try:
-        running = time.time() - float(db.get_meta("wake_alive") or 0) < 3 * HEARTBEAT
-    except ValueError:
-        running = False
+    running = is_running()
     st = detector.states()
     with closing(db.connect()) as c:
         rows = c.execute("SELECT * FROM agents WHERE kind NOT IN ('human', 'remote') ORDER BY id").fetchall()
@@ -125,10 +148,12 @@ class WakeService:
                 if time.time() - swept >= CLEANUP:
                     signals.cleanup()
                     swept = time.time()
-                if time.time() - reminded >= REMIND and not detector.paused():
+                if time.time() - reminded >= REMIND:
+                    method = "remind_manual" if detector.paused() else "remind"
                     for mod in ADAPTERS.values():
-                        if hasattr(mod, "remind"):
-                            mod.remind()
+                        remind = getattr(mod, method, None)
+                        if remind:
+                            remind()
                     reminded = time.time()
                 for call, err in run_once():
                     if self.on_event:
