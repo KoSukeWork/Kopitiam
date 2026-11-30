@@ -8,6 +8,7 @@
 3. 叫醒以后，它读到那一批之前，再来新消息不重复叫。但如果 agent 换了进程（重开过）、或者过了 WAKE_RETRY
    还没读，说明那次多半没送到，就从没读的地方再交一次（接收端按叫醒编号去重）。
 4. 没开着的、用户归档了或者放进回收站的 agent 不管；暂停期间和刚开始感知时的旧消息不补叫。
+5. 适配器可以在 agent 忙时暂缓叫醒，保留未读点名，下轮重新判断。
 """
 from __future__ import annotations
 
@@ -65,6 +66,7 @@ def set_max_rounds(n: int) -> None:
 
 
 WAKE_PREFIX = "kopitiam：你有 "
+WAITING_NOTE_PREFIX = "等它忙完："
 
 
 def wake_text(senders: list[str], count: int, rooms: dict[int | None, dict] | None = None) -> str:
@@ -160,10 +162,12 @@ def chain_len(c, a: int, b: int, upto: int, user: int, idle: float = WAKE_CHAIN_
 
 
 def scan(check: Callable[[dict], str | None],
-         manual_check: Callable[[dict], str | None] | None = None) -> list[WakeCall]:
+         manual_check: Callable[[dict], str | None] | None = None, *,
+         defer: Callable[[dict], str | None] | None = None) -> list[WakeCall]:
     """一轮感知。返回这一轮要叫醒的 agent，并在库里记下（同一批不会再叫第二次）。
 
     check(agent) 由适配器提供：能叫醒返回 None，叫不醒返回原因（记在 note 里给网页显示）。
+    defer(agent) 返回等待原因时保留进度和未读，下一轮重新确认。手动叫醒跳过等待。
     """
     db.init_db()
     user = db.user_id()
@@ -177,7 +181,7 @@ def scan(check: Callable[[dict], str | None],
             names = {r["id"]: r["name"] for r in c.execute("SELECT id, name FROM agents")}
             agents = c.execute(
                 "SELECT a.*, w.agent_id AS w_id, w.enabled, w.seen_upto, w.woken_upto, w.woken_pid, w.woken_at,"
-                " w.user_at, w.manual_id FROM agents a LEFT JOIN wake_state w ON w.agent_id = a.id"
+                " w.user_at, w.manual_id, w.note, w.note_upto FROM agents a LEFT JOIN wake_state w ON w.agent_id = a.id"
                 " WHERE a.kind NOT IN ('human', 'remote')"
             ).fetchall()
             spoke = {a["id"]: a["user_at"] or 0.0 for a in agents}
@@ -195,18 +199,37 @@ def scan(check: Callable[[dict], str | None],
                 redo = unread and (a["woken_pid"] != a["pid"]
                                    or time.time() - (a["woken_at"] or time.time()) >= WAKE_RETRY)
                 start = a["last_read"] if manual or redo else max(a["seen_upto"], a["last_read"])
+                was_deferred = (a["note"] or "").startswith(WAITING_NOTE_PREFIX)
                 if start >= top:
+                    if was_deferred:
+                        c.execute("UPDATE wake_state SET note=NULL, note_upto=NULL WHERE agent_id=?", (a["id"],))
                     continue
-                c.execute("UPDATE wake_state SET seen_upto=MAX(seen_upto, ?) WHERE agent_id=?", (top, a["id"]))
-                if a["archived_at"] or a["trashed_at"] or not db.is_online(a) or (not manual and (stop or not a["enabled"])):
-                    continue  # 这期间的消息以后也不补叫（归档的、在回收站里的也不叫）
-                pending = [r for r in unread_rows(c, start) if a["id"] in mention_targets(r, user)]
-                if not pending:
-                    continue
+                available = (not a["archived_at"] and not a["trashed_at"] and db.is_online(a)
+                             and (manual or not stop and a["enabled"]))
+                pending = [r for r in unread_rows(c, start) if a["id"] in mention_targets(r, user)] if available else []
                 ok = [r for r in pending
                       if manual or r["sender_id"] == user
                       or chain_len(c, a["id"], r["sender_id"], r["id"], user,
                                    since=max(spoke[a["id"]], spoke.get(r["sender_id"], 0.0))) <= 2 * limit]
+                waiting_for_read = bool(ok) and unread and not (manual or redo)
+                why = None
+                if ok:
+                    agent = dict(a)
+                    why = (manual_check or check)(agent) if manual else check(agent)
+                    waiting = defer(agent) if defer and not manual and not why else None
+                    if waiting:
+                        note = WAITING_NOTE_PREFIX + waiting
+                        if note != a["note"] or ok[-1]["id"] != a["note_upto"]:
+                            c.execute("UPDATE wake_state SET note=?, note_upto=? WHERE agent_id=?",
+                                      (note, ok[-1]["id"], a["id"]))
+                        continue  # 不推进 seen_upto，也不记录叫醒
+                if was_deferred:
+                    c.execute("UPDATE wake_state SET note=NULL, note_upto=NULL WHERE agent_id=?", (a["id"],))
+                if waiting_for_read and not why:
+                    continue  # 上一批没读，新点名留到读完或重试时再判断
+                c.execute("UPDATE wake_state SET seen_upto=MAX(seen_upto, ?) WHERE agent_id=?", (top, a["id"]))
+                if not pending:
+                    continue  # 暂停、离线等期间照旧只扫过，不补叫
                 if not ok:
                     who = "、".join(dict.fromkeys(names.get(r["sender_id"], "?") for r in pending))
                     note = (f"和 {who} 连续来回超过 {limit} 次，没有叫醒（你说一句话就重新计数）" if limit
@@ -214,9 +237,6 @@ def scan(check: Callable[[dict], str | None],
                     c.execute("UPDATE wake_state SET note=?, note_upto=? WHERE agent_id=?",
                               (note, pending[-1]["id"], a["id"]))
                     continue
-                if unread and not (manual or redo):
-                    continue  # 上次叫醒的那一批还没读，不重复叫
-                why = (manual_check or check)(dict(a)) if manual else check(dict(a))
                 if why:
                     c.execute("UPDATE wake_state SET note=?, note_upto=? WHERE agent_id=?",
                               (why, ok[-1]["id"], a["id"]))

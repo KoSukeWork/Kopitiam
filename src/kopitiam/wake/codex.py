@@ -398,6 +398,15 @@ def activity(agent: dict) -> dict:
     return state if state["busy"] is not None else signals.transcript_activity(find_by_thread, thread)
 
 
+def defer(agent: dict) -> str | None:
+    from ..export.codex import find_by_thread
+
+    wait = signals.defer_busy(activity(agent), find_by_thread, agent.get("thread_id"))
+    if wait and (_on_daemon(agent) or (hosted_by_desktop(agent.get("pid")) and queue_problem() is None)):
+        return wait
+    return None  # Stop hook 接力必须在忙时交给它
+
+
 # ---- hook（Codex 那边调用） ----
 
 def _codex_pid() -> int | None:

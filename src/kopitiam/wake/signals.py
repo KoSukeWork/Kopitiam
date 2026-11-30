@@ -14,7 +14,7 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
-from ..config import safe, wake_dir
+from ..config import WAKE_BUSY_QUIET, safe, wake_dir
 
 TAKEN_MAX_AGE = 24 * 3600  # 去重标记留一天
 STATE_STALE = 30 * 60      # 「在跑」太久没有结束事件，可能是中断了
@@ -120,16 +120,31 @@ def _transcript_path(finder, key: str, bucket: int) -> Path | None:
     return finder(key)
 
 
-def transcript_activity(finder, key: str | None) -> dict:
+def transcript_mtime(finder, key: str | None) -> float | None:
     try:
         path = _transcript_path(finder, key, int(time.monotonic() // 5)) if key else None
-        if path:
-            at = path.stat().st_mtime
-            if 0 <= time.time() - at < TRANSCRIPT_ACTIVE:
-                return {"busy": True, "since": at, "source": "transcript"}
+        return path.stat().st_mtime if path else None
     except OSError:
-        pass
+        return None
+
+
+def transcript_activity(finder, key: str | None) -> dict:
+    at = transcript_mtime(finder, key)
+    if at is not None and 0 <= time.time() - at < TRANSCRIPT_ACTIVE:
+        return {"busy": True, "since": at, "source": "transcript"}
     return {"busy": None, "since": None, "source": "transcript"}
+
+
+def defer_busy(state: dict, finder, key: str | None) -> str | None:
+    """只有接收端记录的忙碌能暂缓叫醒，超过无动静上限就按通常方式交付。"""
+    if state["source"] != "hook" or state["busy"] is not True:
+        return None
+    at = transcript_mtime(finder, key)
+    # 还没有记录文件时，从 hook 记下的回合开始时间算，最多也只等两分钟。
+    at = at if at is not None else state["since"]
+    if at is not None and -1 <= time.time() - at < WAKE_BUSY_QUIET:
+        return "这一轮做完后，还有点名未读才叫醒"
+    return None
 
 
 def cleanup() -> None:

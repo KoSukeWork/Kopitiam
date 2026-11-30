@@ -34,6 +34,12 @@ def activity(agent: dict) -> dict:
     return state if state["busy"] is not None else signals.transcript_activity(find_session, agent.get("cwd"))
 
 
+def defer(agent: dict) -> str | None:
+    from ..export.pi import find_session
+
+    return signals.defer_busy(activity(agent), find_session, agent.get("cwd"))
+
+
 def wake(call) -> None:
     signals.write("pi", call)
 

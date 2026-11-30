@@ -40,6 +40,12 @@ def activity(agent: dict) -> dict:
     return state if state["busy"] is not None else signals.transcript_activity(find_session, agent.get("cwd"))
 
 
+def defer(agent: dict) -> str | None:
+    from ..export.claude import find_session
+
+    return signals.defer_busy(activity(agent), find_session, agent.get("cwd"))
+
+
 # ---- 适配器（感知模块那边调用） ----
 
 def check(agent: dict) -> str | None:

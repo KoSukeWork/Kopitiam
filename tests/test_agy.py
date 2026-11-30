@@ -74,6 +74,7 @@ def test_message_to_agy_only_pops_a_notification(room, toasts, monkeypatch):
     touched = []
     monkeypatch.setattr(agy, "signals", SimpleNamespace(take=agy.signals.take,
                                                         write=lambda *a, **k: touched.append("signal")))
+    monkeypatch.setattr(agy, "activity", lambda agent: {"busy": True, "source": "transcript", "since": 0})
     monkeypatch.setattr("subprocess.Popen", lambda *a, **k: touched.append("process"))
     db.Chat().send(other, "接口改好了，你接着做前端", to=[_row(target)["name"]])
     results = service.run_once()

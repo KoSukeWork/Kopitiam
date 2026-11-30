@@ -14,6 +14,7 @@ from .detector import WakeCall
 # 每个适配器：check(agent) -> 叫不醒的原因或 None；wake(call) -> 结果说明或 None（= 已叫醒），失败抛异常；
 # 可选 hint(agent) -> 能叫醒但有限制时的说明（给网页显示）；可选 remind() -> 定时调用（Codex 用来弹通知）；
 # 可选 typed() -> 每轮感知之前，把接收端记下的「用户在 agent 窗口里打了字」交给感知模块（pi、dsh）
+# 可选 defer(agent) -> 当前要暂缓叫醒的原因，或 None（照常叫醒）
 ADAPTERS = {"claude": claude, "codex": codex, "dsh": dsh, "pi": pi, "agy": agy}
 # 不打算做自动唤醒的 agent：网页上直接写明怎么让它读消息
 UNSUPPORTED = {"nextchat": "NextChat 不能自动唤醒：在它的对话里说「看一下聊天室」，它才会去读"}
@@ -32,6 +33,11 @@ def check(agent: dict) -> str | None:
 def activity(agent: dict) -> dict | None:
     probe = getattr(ADAPTERS.get(agent["kind"]), "activity", None)
     return probe(agent) if probe else None
+
+
+def defer(agent: dict) -> str | None:
+    decision = getattr(ADAPTERS.get(agent["kind"]), "defer", None)
+    return decision(agent) if decision else None
 
 
 def manual_reason(agent: dict, *, wake: dict | None = None, activity_state: dict | None = None) -> str | None:
@@ -64,7 +70,7 @@ def run_once() -> list[tuple[WakeCall, str | None]]:
             except Exception:  # NOTE: 记不下「用户打了字」不能挡住这一轮叫醒
                 pass
     results = []
-    for call in detector.scan(check, manual_reason):
+    for call in detector.scan(check, manual_reason, defer=defer):
         note = err = None
         try:
             note = ADAPTERS[call.kind].wake(call)

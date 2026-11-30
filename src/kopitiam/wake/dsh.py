@@ -61,6 +61,12 @@ def activity(agent: dict) -> dict:
     return state if state["busy"] is not None else signals.transcript_activity(find_by_thread, thread)
 
 
+def defer(agent: dict) -> str | None:
+    from ..export.dsh import find_by_thread
+
+    return signals.defer_busy(activity(agent), find_by_thread, agent.get("thread_id"))
+
+
 def wake(call) -> None:
     if not signals.path("dsh", call.pid).exists():
         raise RuntimeError("信号文件不见了（dsh 可能已经关掉）")

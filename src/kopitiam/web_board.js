@@ -119,7 +119,7 @@ function boardActivity(agent) {
 const boardStatuses = {
   offline: "打开后说「看一下聊天室」", manual: "只能手动", disabled: "没在叫",
   limited: "来回超上限", failed: "叫醒失败", unread: "叫了没读", delivered: "已交给它",
-  missed: "漏叫", new: "刚到", clear: "无积压",
+  missed: "漏叫", new: "刚到", waiting: "等它忙完", clear: "无积压",
 };
 
 function boardChat(agent, group = agent.oldest_group) {
@@ -233,7 +233,8 @@ function renderBoard(data) {
   const working = [], waiting = [], clear = [];
   for (const agent of data.agents) {
     if (agent.needs_you) continue;
-    if (agent.activity?.busy === true) working.push(agent);
+    if (agent.status === "waiting") waiting.push(agent);
+    else if (agent.activity?.busy === true) working.push(agent);
     else if (agent.unread_count) waiting.push(agent);
     else clear.push(agent);
   }

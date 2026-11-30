@@ -30,6 +30,8 @@ def _status(row, pending, *, online, running, paused, reason, busy, now):
             return "limited", True
         if note.startswith("叫醒失败："):
             return "failed", True
+        if note.startswith(detector.WAITING_NOTE_PREFIX):
+            return "waiting", False
     if oldest <= (row["woken_upto"] or 0):
         if busy is not True and row["woken_at"] is not None and now - row["woken_at"] >= WAKE_NEEDS_YOU:
             return "unread", True

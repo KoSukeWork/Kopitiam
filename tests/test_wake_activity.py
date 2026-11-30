@@ -67,6 +67,27 @@ def test_dsh_uses_its_session_and_pids_separately():
     assert dsh.activity({"pid": pid, "thread_id": "a/b"})["busy"] is True
     assert dsh.activity({"pid": pid, "thread_id": "other"})["busy"] is False
     assert dsh.activity({"pid": pid + 1, "thread_id": "a/b"})["busy"] is None
+    assert dsh.defer({"pid": pid, "thread_id": "a/b"})
+    assert dsh.defer({"pid": pid, "thread_id": "other"}) is None
+
+
+def test_pi_waits_only_with_recent_hook_activity(home):
+    pid = os.getpid()
+    path = wake_dir() / f"pi-{pid}.state.json"
+    agent = {"pid": pid, "cwd": str(home)}
+    signals.write_activity(path, True)
+    assert pi.defer(agent)
+    signals.write_activity(path, False)
+    assert pi.defer(agent) is None
+
+
+def test_codex_daemon_waits_when_its_hook_reports_busy(monkeypatch):
+    monkeypatch.setattr(codex, "hosted_by_desktop", lambda pid: False)
+    agent = {"host": "codex-daemon", "pid": os.getpid(), "thread_id": "test"}
+    codex._set_busy("test", True)
+    assert codex.defer(agent)
+    codex._set_busy("test", False)
+    assert codex.defer(agent) is None
 
 
 def test_agy_activity_reads_only_its_transcript(home):

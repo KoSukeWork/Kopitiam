@@ -6,7 +6,8 @@ import time
 import pytest
 
 from kopitiam import db
-from kopitiam.config import WAKE_NEEDS_YOU
+from kopitiam.config import WAKE_BUSY_QUIET, WAKE_NEEDS_YOU
+from kopitiam.export import claude as claude_export
 from kopitiam.wake import board, claude, codex, detector, service
 
 
@@ -146,3 +147,103 @@ def test_busy_codex_does_not_report_overdue(home, monkeypatch):
     codex._set_busy("test-thread", False)
     item, = board.snapshot()["agents"]
     assert item["status"] == "manual" and item["open_url"] == "codex://threads/test-thread"
+
+
+@pytest.fixture
+def claude_transcript(home, monkeypatch):
+    record = home / "claude-example.jsonl"
+    record.touch()
+    monkeypatch.setattr(claude_export, "find_session", lambda cwd: record)
+    return record
+
+
+def _mark_claude_busy():
+    env = {"CLAUDE_PID": str(os.getpid())}
+    claude.hook_prompt('{"source":"system","prompt":"后台消息"}', env)
+    return env
+
+
+@pytest.mark.parametrize("read_while_busy", [False, True])
+def test_claude_busy_retains_all_unread_until_idle(recipient, claude_transcript, read_while_busy):
+    env = _mark_claude_busy()
+    chat = db.Chat()
+    chat.send(db.user_id(), "@recipient first")
+    assert service.run_once() == []
+    assert not claude.signal_path(os.getpid()).read_text(encoding="utf-8")
+    summary = board.snapshot()
+    item, = summary["agents"]
+    assert item["status"] == "waiting" and not item["can_wake"]
+    assert summary["needs_you"] == board.snapshot(include_agents=False)["needs_you"] == 0
+
+    chat.send(db.user_id(), "@recipient second")
+    assert service.run_once() == []
+    with db._conn() as c:
+        row = c.execute("SELECT * FROM wake_state WHERE agent_id=?", (recipient,)).fetchone()
+    assert row["seen_upto"] == row["woken_upto"] == 0
+    assert row["note_upto"] == 2 and row["note"].startswith(detector.WAITING_NOTE_PREFIX)
+
+    if read_while_busy:
+        assert "#2" in chat.read(recipient)
+    claude.hook_stop(env)
+    calls = service.run_once()
+    if read_while_busy:
+        assert calls == [] and board.snapshot()["agents"][0]["status"] == "clear"
+        assert not detector.states()[recipient]["note"]
+    else:
+        (call, error), = calls
+        assert error is None and call.message_ids == [1, 2]
+        assert board.snapshot()["agents"][0]["status"] == "delivered"
+        assert service.run_once() == []
+
+
+def test_new_deferred_mention_survives_until_prior_batch_is_read(recipient):
+    chat = db.Chat()
+    chat.send(db.user_id(), "@recipient already delivered")
+    assert service.run_once()[0][0].message_ids == [1]
+    env = _mark_claude_busy()
+    chat.send(db.user_id(), "@recipient wait for this too")
+    assert service.run_once() == []
+    assert board.snapshot()["agents"][0]["status"] == "waiting"
+    claude.hook_stop(env)
+    assert service.run_once() == []  # 上一批仍没读，先不重复打扰
+    assert "#1" in chat.read(recipient, limit=1)
+    (call, error), = service.run_once()
+    assert error is None and call.message_ids == [2]
+
+
+def test_manual_request_bypasses_busy_wait(recipient, claude_transcript):
+    _mark_claude_busy()
+    db.Chat().send(db.user_id(), "@recipient test")
+    assert service.run_once() == []
+    board.request_wake("recipient", db.user_id())
+    (call, error), = service.run_once()
+    assert call.manual_id and call.message_ids == [1] and error is None
+
+
+def test_chain_limit_wins_over_busy_wait(recipient, home, claude_transcript):
+    _mark_claude_busy()
+    sender = db.claim("pi", cwd=str(home), name="sender", pid=os.getpid())
+    detector.set_max_rounds(0)
+    db.Chat().send(sender, "@recipient test", to=[])
+    assert service.run_once() == []
+    item = next(row for row in board.snapshot()["agents"] if row["name"] == "recipient")
+    assert item["status"] == "limited" and item["needs_you"]
+
+
+@pytest.mark.parametrize("source", ["transcript_only", "quiet", "no_transcript"])
+def test_claude_busy_fallback_does_not_block_wake(recipient, home, claude_transcript, source):
+    agent = {"pid": os.getpid(), "cwd": str(home)}
+    if source == "transcript_only":
+        assert claude.activity(agent)["source"] == "transcript" and claude.activity(agent)["busy"] is True
+    else:
+        _mark_claude_busy()
+        old = time.time() - WAKE_BUSY_QUIET - 1
+        if source == "no_transcript":
+            claude_transcript.unlink()
+            claude._activity_path(os.getpid()).write_text(json.dumps({"busy": True, "at": old}), encoding="utf-8")
+        else:
+            os.utime(claude_transcript, (old, old))
+        assert claude.activity(agent)["source"] == "hook" and claude.activity(agent)["busy"] is True
+    db.Chat().send(db.user_id(), "@recipient test")
+    (call, error), = service.run_once()
+    assert error is None and call.message_ids == [1]

@@ -719,6 +719,7 @@ def test_codex_check_needs_thread_and_hook(home, monkeypatch):
 def test_codex_stop_hook_hands_off_to_the_right_thread(codex_room):
     c, codex = codex_room
     codex.hook_start()
+    codex._set_busy("thread-1", True)  # 命令行接力需要趁这轮没结束先写好信号
     _send(db.user_id(), "codex", "帮我 review")
     assert [(x.name, err) for x, err in service.run_once()] == [("codex", None)]
     assert _note(c).startswith("已交给 Codex")
@@ -1039,6 +1040,18 @@ def test_manual_codex_request_gets_a_new_queue_entry_and_link(codex_room, codex_
     age_pending()
     adapter.remind_manual()
     assert links == ["codex://threads/wake/thread-1"]
+
+
+def test_busy_desktop_codex_leaves_the_queue_untouched_until_idle(codex_room, codex_queue, monkeypatch):
+    _, adapter = codex_room
+    monkeypatch.setattr(adapter, "hosted_by_desktop", lambda pid: True)
+    adapter._set_busy("thread-1", True)
+    mid = _send(db.user_id(), "codex", "等这一轮做完")
+    assert service.run_once() == [] and _queue_rows(codex_queue) == []
+    adapter._set_busy("thread-1", False)
+    (call, error), = service.run_once()
+    assert call.message_ids == [mid] and error is None
+    assert len(_queue_rows(codex_queue)) == 1
 
 
 def test_desktop_wake_queues_then_links_then_reminds(codex_room, codex_queue, toasts, monkeypatch):
