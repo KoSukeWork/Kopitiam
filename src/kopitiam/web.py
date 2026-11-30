@@ -2660,6 +2660,23 @@ function setTheme(id) {
   else document.documentElement.dataset.theme = id;
   try { localStorage.setItem("kopitiam-theme", id); } catch (e) {}
   renderThemes();
+  renderFavicon();
+}
+
+// 标签页图标：logo 的咖啡杯放在主题渐变色的圆角方块上，换主题、系统切深浅色时跟着变。
+// 杯子颜色沿用主题里「我的消息」的配对色（它保证在主色上看得清），主色不是渐变起点时用白色
+function renderFavicon() {
+  const css = getComputedStyle(document.documentElement), v = (name) => css.getPropertyValue(name).trim();
+  const ink = v("--mine-bg") === v("--g1") ? v("--mine-ink") : "#ffffff";
+  const art = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">' +
+    '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="' + v("--g1") +
+    '"/><stop offset="1" stop-color="' + v("--g2") + '"/></linearGradient></defs>' +
+    '<rect width="32" height="32" rx="8" fill="url(#g)"/>' +
+    '<g transform="translate(16 16.5) scale(.86) translate(-17 -14.5)" fill="none" stroke="' + ink +
+    '" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round">' + LOGO + '</g></svg>';
+  let link = document.querySelector('link[rel="icon"]');
+  if (!link) link = document.head.appendChild(Object.assign(document.createElement("link"), { rel: "icon", type: "image/svg+xml" }));
+  link.href = "data:image/svg+xml," + encodeURIComponent(art);
 }
 
 function renderThemes() {
@@ -2682,6 +2699,8 @@ for (const s of document.querySelectorAll("[data-icon]")) s.replaceWith(icon(s.d
 for (const m of document.querySelectorAll("[data-logo]")) m.innerHTML = svg(LOGO, Number(m.dataset.size || 20), 30, 2.1);
 
 renderThemes();
+renderFavicon();
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", renderFavicon);
 $("themeBtn").onclick = (e) => { e.stopPropagation(); $("themePop").hidden = !$("themePop").hidden; };
 document.addEventListener("click", (e) => {
   if (!$("themePop").contains(e.target)) $("themePop").hidden = true;
