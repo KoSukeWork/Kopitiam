@@ -1119,11 +1119,13 @@ main.page > #groupHeader { display:none; }
   .backup-row { flex-wrap:wrap; gap:8px; }
   .backup-actions { margin-left:auto; }
 }
+__BOARD_CSS__
 </style>
 </head>
 <body>
 <aside id="side">
   <div class="brand"><span class="mark" data-logo></span><div><div class="logo">kopitiam</div><div class="sub" id="brandsub">本地聊天室</div></div></div>
+  <button id="boardBtn" class="sidebtn"><span data-icon="grid"></span>一览<span id="boardBadge" hidden></span></button>
   <div id="sideScroll"><div id="groups"></div><div id="agents"></div></div>
   <div id="themes">
     <button id="backupBtn" class="sidebtn"><span data-icon="cloud"></span>云备份<span class="cur" id="backupCur">未设置</span></button>
@@ -1180,6 +1182,20 @@ main.page > #groupHeader { display:none; }
     </div>
     <div id="hiddenList"></div>
   </section>
+  <section id="boardPage" aria-labelledby="boardTitle" hidden>
+    <div class="pagebar">
+      <button id="boardMenu" class="btn" aria-label="成员列表"><span data-icon="menu"></span></button>
+      <h1 id="boardTitle">一览</h1>
+      <button id="boardBack" class="btn"><span data-icon="back"></span>返回聊天</button>
+    </div>
+    <div id="boardScroll">
+      <div class="board-content">
+        <div id="boardSummary"></div>
+        <div id="boardFeedback" role="status" hidden></div>
+        <div id="boardRows"></div>
+      </div>
+    </div>
+  </section>
 </main>
 <script>
 const TOKEN = new URLSearchParams(location.search).get("t") || "";
@@ -1208,6 +1224,7 @@ function el(tag, cls, text) {
 
 // ---- 图标：线条 SVG。innerHTML 只用于下面这些写死的常量，不碰任何消息内容 ----
 const ICONS = {
+  grid: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
   cloud: '<path d="M6 17.5a4 4 0 0 1-.6-8 6.5 6.5 0 0 1 12.5 1.7 3.2 3.2 0 1 1 .1 6.3"/><path d="M12 20V11m-3 3 3-3 3 3"/>',
   clip: '<path d="M20.5 11.5l-8.2 8.2a5 5 0 0 1-7.1-7.1l8.6-8.6a3.4 3.4 0 0 1 4.8 4.8l-8.6 8.6a1.7 1.7 0 0 1-2.4-2.4l7.9-7.9"/>',
   send: '<path d="M12 19V5"/><path d="M5.5 11.5L12 5l6.5 6.5"/>',
@@ -1673,14 +1690,15 @@ function openGroupEditor(g = null, addOnly = false) {
 
 function selectGroup(id) {
   if (!groupsById[id]) return;
+  if (!beginChatSwitch(null, id)) return;
   closeHidden(); closeSide(); hideMentions();
   selected = null; selectedGroup = id; groupHeadJson = ""; groupHistoryKey = "";
   document.body.classList.add("in-group");
   $("list").hidden = true; $("groupList").hidden = false; $("groupList").replaceChildren();
   $("to").closest(".torow").hidden = true;
-  $("to").value = "";
+  const scrollTop = restoreChatDraft();
   agentJson = ""; renderAgents(Object.values(agentsByName)); renderGroups(); renderGroupHeader();
-  updateEmpty(); loadGroupHistory(id, true);
+  updateEmpty(); loadGroupHistory(id, true, scrollTop);
   if (!groupsById[id].archived_at) $("text").focus();
 }
 
@@ -1714,7 +1732,7 @@ function timelineItems(messages, events) {
   return result;
 }
 
-async function loadGroupHistory(id, force = false) {
+async function loadGroupHistory(id, force = false, scrollTop = null) {
   const g = groupsById[id]; if (!g || selectedGroup !== id) return;
   const key = id + "|" + g.last?.id + "|" + g.count + "|" + g.event_id;
   if (!force && key === groupHistoryKey) { markGroupSeen(id, loadedGroups[id] || 0); return; }
@@ -1727,14 +1745,16 @@ async function loadGroupHistory(id, force = false) {
     const stream = $("stream"), bottom = force || stream.scrollTop + stream.clientHeight >= stream.scrollHeight - 40;
     const items = timelineItems(out.messages, out.events || []);
     $("groupList").replaceChildren(...items.map(x => x.event ? groupEvent(x.data) : messageNode(x.data)));
-    updateEmpty(); if (bottom) stream.scrollTop = stream.scrollHeight;
+    updateEmpty();
+    if (scrollTop !== null) stream.scrollTop = scrollTop;
+    else if (bottom) stream.scrollTop = stream.scrollHeight;
     loadedGroups[id] = out.messages.at(-1)?.id || 0;
     markGroupSeen(id, loadedGroups[id]);
   } catch (e) { if (seq === groupHistorySeq) groupHistoryKey = ""; }
 }
 
 async function markGroupSeen(id, upto) {
-  if (selectedGroup !== id || document.hidden || (seenGroups[id] || 0) >= upto) return;
+  if (selectedGroup !== id || boardOpen || document.hidden || (seenGroups[id] || 0) >= upto) return;
   const previous = seenGroups[id] || 0; seenGroups[id] = upto;
   try {
     const out = await post("/api/seen", {group:id, upto});
@@ -2110,6 +2130,7 @@ function renderAgents(agents) {
 function setArchived(name, value) { return agentOp("/api/archive", { name, archived: value }); }
 
 async function openHidden() {
+  closeBoard();
   closeSide();
   $("main").classList.add("page");
   $("hiddenPage").hidden = false;
@@ -2266,7 +2287,7 @@ function agentRow(a) {
     div.append(ops);
   }
   // 点 agent / 同事 = 和它对话；点 user = 我的消息（在那里发送 = 发给自己）；再点一次回到全部消息
-  div.onclick = () => select(a.name === selected ? null : a.name);
+  div.onclick = () => select(a.name === selected && !boardOpen ? null : a.name);
   return div;
 }
 
@@ -2312,6 +2333,7 @@ function updateConvbar() {
 function closeSide() { $("side").classList.remove("open"); $("backdrop").classList.remove("show"); }
 
 function select(name) {
+  if (!beginChatSwitch(name, null)) return;
   closeHidden();
   hideMentions(); selectedGroup = null; groupHistorySeq++; groupHistoryKey = "";
   document.body.classList.remove("in-group");
@@ -2322,23 +2344,23 @@ function select(name) {
   selected = name;
   updateSend(); renderGroups();
   updateConvbar();
-  $("to").value = name || "";
+  const scrollTop = restoreChatDraft();
   agentJson = "";  // 强制重绘左栏，更新高亮
   poll();
   applyFilter();
   closeSide();
-  const s = $("stream"); s.scrollTop = s.scrollHeight;
+  const s = $("stream"); s.scrollTop = scrollTop ?? s.scrollHeight;
   $("text").focus();
-  if (name) loadHistory(name);
+  if (name) loadHistory(name, scrollTop);
 }
 
 // 页面一开始只加载最新的 200 条；进入某个对话时，再从服务器补全它最近 200 条历史
-async function loadHistory(name) {
+async function loadHistory(name, scrollTop = null) {
   const r = await api("/api/messages?with=" + encodeURIComponent(name));
   if (selected !== name) return;  // 等待期间已经切到别的对话
   for (const m of (r.messages || [])) addMessage(m, true);
   applyFilter();
-  const s = $("stream"); s.scrollTop = s.scrollHeight;
+  const s = $("stream"); s.scrollTop = scrollTop ?? s.scrollHeight;
 }
 
 function messageNode(m) {
@@ -2432,9 +2454,10 @@ async function poll() {
   if (st.error === "forbidden") { setConn("token"); return; }  // token 不对：服务重启过
   setConn("");
   applyRestoreState(st.restart_required);
+  renderBoardBadge(st.needs_you);
   if (restartRequired) return;
   const s = $("stream");
-  const atBottom = s.scrollTop + s.clientHeight >= s.scrollHeight - 40;
+  const atBottom = !boardOpen && s.scrollTop + s.clientHeight >= s.scrollHeight - 40;
   groupsById = Object.fromEntries((st.groups || []).map(g => [g.id, g]));
   for (const m of (st.messages || [])) addMessage(m);
   for (const [id, d] of Object.entries(st.deliveries || {})) setDelivery(id, d);
@@ -2442,13 +2465,14 @@ async function poll() {
   renderWakeBtn();
   renderAgents(st.agents || []);
   renderGroups();
-  if (selectedGroup) { renderGroupHeader(); loadGroupHistory(selectedGroup); }
+  if (selectedGroup && !boardOpen) { renderGroupHeader(); loadGroupHistory(selectedGroup); }
   for (const [name, a] of Object.entries((wakeInfo || {}).agents || {})) {
     if (name in lastWoken && a.woken_at && a.woken_at !== lastWoken[name]) startWoke(name);
     lastWoken[name] = a.woken_at;
   }
   updateEmpty();
   if (!selectedGroup && (st.messages || []).length && atBottom) s.scrollTop = s.scrollHeight;
+  if (boardOpen) loadBoard();
   booted = true;
 }
 
@@ -2538,31 +2562,38 @@ async function send() {
   const to = $("to").value.split(",").map(s => s.trim()).filter(Boolean);
   if (groupsById[selectedGroup]?.archived_at) return;
   if (!text.trim() && !pendingFiles.length) return;
+  const key = chatKey(), files = pendingFiles;
   let out;
   try {
     out = await api("/api/send", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({text, ...(selectedGroup ? {group:selectedGroup} : {to}), files:pendingFiles.map(f => f.path)}),
+      body: JSON.stringify({text, ...(selectedGroup ? {group:selectedGroup} : {to}), files:files.map(f => f.path)}),
     });
   } catch (e) { alert("发送失败：连不上 kopitiam web"); return; }
   if (!out.ok) { alert(out.message || "发送失败"); return; }
-  $("text").value = "";
-  hideMentions();
-  autosize();
-  pendingFiles = []; renderChips();
+  if (chatKey() === key) {
+    if ($("text").value === text) $("text").value = "";
+    if (pendingFiles === files) pendingFiles = [];
+    hideMentions(); autosize(); renderChips();
+  } else {
+    const draft = chatDrafts.get(key);
+    if (draft?.text === text) draft.text = "";
+    if (draft?.files === files) draft.files = [];
+  }
   poll();
 }
 
 async function upload(files) {
   if (restartRequired) return;
+  const target = pendingFiles;
   for (const f of files) {
     const r = await api("/api/upload?name=" + encodeURIComponent(f.name), {
       method: "POST", headers: { "Content-Type": "application/octet-stream" }, body: f,
     });
-    if (r.ok) pendingFiles.push({ name: f.name, path: r.path });
+    if (r.ok) target.push({ name: f.name, path: r.path });
   }
-  renderChips();
+  if (pendingFiles === target) renderChips();
 }
 
 // ---- 主题：选择只存在这个浏览器里（localStorage 不可用时就不记，照样能切换） ----
@@ -2651,11 +2682,16 @@ $("text").addEventListener("keydown", (e) => {
   if (!e.shiftKey) { e.preventDefault(); send(); }  // Enter 发送；Shift+Enter 照浏览器默认换行
 });
 document.addEventListener("click", e => { if (e.target !== $("text") && !$("mentions").contains(e.target)) hideMentions(); });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && selectedGroup) loadGroupHistory(selectedGroup); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (boardOpen) loadBoard();
+  else if (selectedGroup) loadGroupHistory(selectedGroup);
+});
 $("pick").onclick = () => $("file").click();
 $("file").onchange = (e) => { upload([...e.target.files]); e.target.value = ""; };
 $("menuBtn").onclick = () => { $("side").classList.add("open"); $("backdrop").classList.add("show"); };
 $("backdrop").onclick = closeSide;
+__BOARD_JS__
 poll();
 pollBackup();
 setInterval(pollBackup, 1500);
@@ -2664,3 +2700,5 @@ setInterval(poll, 1500);
 </body>
 </html>
 """.replace("__PEER_PORT__", str(PEER_PORT))
+INDEX_HTML = INDEX_HTML.replace("__BOARD_CSS__", Path(__file__).with_name("web_board.css").read_text(encoding="utf-8"))
+INDEX_HTML = INDEX_HTML.replace("__BOARD_JS__", Path(__file__).with_name("web_board.js").read_text(encoding="utf-8"))
