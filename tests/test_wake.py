@@ -84,6 +84,12 @@ def test_broadcast_and_own_messages_do_not_wake(room):
     assert _scan() == []
 
 
+def test_direct_spoken_mention_wakes_only_target(room):
+    a, b, user = room
+    mid = _send(a, [], "@B 有空请看一下")
+    assert _woken(_scan()) == {"B": [mid]}
+
+
 def test_offline_agent_is_not_woken_and_gets_no_backlog(room, home):
     a, b, user = room
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])

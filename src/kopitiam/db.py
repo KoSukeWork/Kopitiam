@@ -956,7 +956,7 @@ def parse_mentions(text: str, candidates, sender: int) -> list[int]:
         for row in names:
             if tail.startswith(row["name"].lower()):
                 end = len(row["name"])
-                boundary = end == len(tail) or not re.match(r"[a-z0-9_]", tail[end])
+                boundary = not re.match(r"[a-z0-9_@-]|\.[a-z0-9_@-]", tail[end:])
                 if boundary and row["id"] != sender and row["id"] not in found:
                     found.append(row["id"])
                 break
@@ -1093,8 +1093,8 @@ class Chat:
 
     def send(self, me: int, text: str, to: list[str] | None = None,
              files: list[str] | None = None, group: int | None = None, *, orig_names: list[str] | None = None,
-             text_max: int = TEXT_MAX) -> str:
-        """orig_names / text_max 只给 forward 用：保留附件原名、正文多留出「转发自…」那一行。"""
+             text_max: int = TEXT_MAX, keep_original_mentions: bool = False) -> str:
+        """转发时保留附件原名和正文里的点名文字，正文多留出「转发自…」那一行。"""
         with _conn() as c:
             c.execute("BEGIN IMMEDIATE")
             try:
@@ -1163,6 +1163,15 @@ class Chat:
                                 archived.append(f"{row['name']} 在回收站")
                             elif row["archived_at"]:
                                 archived.append(f"{row['name']} 已归档")
+                    if not keep_original_mentions and "@" in (text or ""):
+                        candidates = {r["id"]: r for r in c.execute(
+                            "SELECT id, name, archived_at FROM agents WHERE kind <> 'remote' AND trashed_at IS NULL"
+                        )}
+                        for aid in parse_mentions(text, candidates.values(), me):
+                            if aid not in to_ids:
+                                to_ids.append(aid)
+                                if candidates[aid]["archived_at"]:
+                                    archived.append(f"{candidates[aid]['name']} 已归档")
 
                 # 6. 正文长度（放在写库之前，任何失败都不能有半截数据）
                 text = text or ""
@@ -1253,6 +1262,8 @@ class Chat:
             out += "（发往别的电脑的部分会在后台投递）"
         if archived:
             out += f"（{'、'.join(archived)}：消息会保存，但不会叫醒它）"
+        if group_row is None and not to_ids:
+            out += "\n群外广播：不会叫醒任何人；要谁处理就 @ 他，或者用 to=[名字]"
         return out
 
     # ---- 转发（网页用）：把一条消息转给别人，标明原发送者和来源 ----
@@ -1279,7 +1290,7 @@ class Chat:
         files = [a["path"] for a in atts if Path(a["path"]).is_file()]
         names = [a["orig_name"] for a in atts if Path(a["path"]).is_file()]
         return self.send(me, head + "\n" + body if body else head, to, files,
-                         orig_names=names, text_max=TEXT_MAX + FORWARD_EXTRA)
+                         orig_names=names, text_max=TEXT_MAX + FORWARD_EXTRA, keep_original_mentions=True)
 
     # ---- 6.4 read ----
 

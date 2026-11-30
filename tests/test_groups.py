@@ -34,10 +34,37 @@ def last():
     ("claude@Client a@b.com", []), ("@frontend", []), ("@user", [4]),
     ("@nobody", []), ("(@codex@web) @codex@web", [2]),
     ("@username", []), ("请 @codex@web.", [2]), ("@claude@api-2", [6]),
+    ("@codex@missing @codex@web-3 @codex.client", []),
 ])
 def test_mentions(text, expected):
     candidates = [{"id": i, "name": n} for i, n in enumerate(["frontend", "codex", "codex@web", "Client", "user", "claude@api", "claude@api-2"])]
     assert db.parse_mentions(text, candidates, 0) == expected
+
+
+def test_direct_mentions_merge_in_order_and_ignore_self_remote_and_unknown(agents):
+    a, b, web, outsider = agents
+    chat = db.Chat()
+    peer = db.add_peer("node-outside", "remote", "example:123", "secret")
+    chat.archive("outsider")
+    out = chat.send(a, f"@codex@web @frontend @{peer['alias']} @missing @codex @outsider @user @codex@web",
+                    to=["codex", "codex"])
+    assert json.loads(last()["to_ids"]) == [b, web, outsider, db.user_id()]
+    assert "outsider 已归档" in out
+    assert "@missing" in last()["text"]
+    assert chat.send(a, "@frontend @missing", to=[]).startswith("已发送")
+    assert json.loads(last()["to_ids"]) == []
+
+
+def test_direct_broadcast_and_forward_ignore_mentions(agents):
+    a, b, _, outsider = agents
+    chat = db.Chat()
+    out = chat.send(a, "@outsider broadcast", to=["all"])
+    mid = last()["id"]
+    assert json.loads(last()["to_ids"]) == []
+    assert "群外广播：不会叫醒任何人" in out
+    assert chat.forward(db.user_id(), mid, ["codex"]).startswith("已发送")
+    assert json.loads(last()["to_ids"]) == [b]
+    assert "@outsider" in last()["text"]
 
 
 def test_group_send_routing_and_old_visibility(agents):

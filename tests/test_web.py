@@ -100,6 +100,10 @@ def test_group_web_lifecycle(server, home):
     assert "restored" in [e["kind"] for e in get(f"/api/messages?group={g}")["events"]]
     assert post("/api/send", {"text": "legacy broadcast", "to": []})["ok"]
     assert get("/api/state")["messages"][-1]["group"] is None
+    reply = post("/api/send", {"text": "@codex@web 点名", "to": ["api"]})
+    assert reply["ok"] and "→ api、codex@web" in reply["message"]
+    message = get("/api/state")["messages"][-1]
+    assert message["group"] is None and message["to"] == ["api", "codex@web"]
 
 
 def test_group_web_validation_is_atomic(server, home):
