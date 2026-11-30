@@ -18,9 +18,22 @@ export default function (pi: ExtensionAPI) {
   const name = `pi-${process.pid}.signal`;
   const file = join(dir, name);
   const typed = join(dir, `pi-${process.pid}.typed`);
+  const state = join(dir, `pi-${process.pid}.state.json`);
   let watcher: FSWatcher | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let lastId = "";
+
+  const markActivity = (busy: boolean) => {
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(state, JSON.stringify({ busy, at: Date.now() / 1000 }));
+    } catch {
+      // 记不下也不影响当前回合
+    }
+  };
+
+  pi.on("agent_start", () => markActivity(true));
+  pi.on("agent_end", () => markActivity(false));
 
   const deliver = () => {
     let msg: { id?: string; text?: string };
@@ -38,6 +51,7 @@ export default function (pi: ExtensionAPI) {
     if (watcher) return;
     mkdirSync(dir, { recursive: true });
     writeFileSync(file, ""); // 文件在 = 这个 pi 能被叫醒
+    markActivity(false);
     // 监视文件夹而不是文件本身：一次写入可能触发好几次事件，合并成一次
     watcher = watch(dir, (_event, changed) => {
       if (changed !== name) return;
@@ -60,10 +74,13 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     watcher?.close();
     watcher = undefined;
-    try {
-      unlinkSync(file);
-    } catch {
-      // 已经不在了
+    clearTimeout(timer);
+    for (const path of [file, state]) {
+      try {
+        unlinkSync(path);
+      } catch {
+        // 已经不在了
+      }
     }
   });
 }

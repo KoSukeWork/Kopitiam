@@ -39,7 +39,6 @@ HANDED_OFF = "已交给 Codex：它这一轮做完会接着读（闲着的话会
 REMIND_IDLE = 3     # 对话闲着（hook 记下的状态）：交出去这么久还没被接走就提醒（秒）
 REMIND_AFTER = 20   # 不知道对话忙不忙时（还没装记录状态的 hook）：交出去这么久还没被接走、
 IDLE_FOR = 15       # 并且记录文件这么久没动，才当它闲着（秒）
-STATE_STALE = 1800  # 「正在忙」记了这么久还没结束（比如 Codex 中途崩了）：不再相信它（秒）
 WAKE_LINK_AFTER = 8  # 桌面版：排进队列这么久还没被拿走（对话多半没加载），就打开唤醒链接（秒）
 REMIND_QUEUED = 45   # 打开唤醒链接以后还是没开始、对话也闲着：排进队列这么久以后弹通知（秒）
 
@@ -382,28 +381,21 @@ def _state_path(thread: str) -> Path:
 
 
 def _set_busy(thread: str | None, busy: bool) -> None:
-    if not thread:
-        return
-    p = _state_path(thread)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"busy": busy, "at": time.time()}), encoding="utf-8")
+    if thread:
+        signals.write_activity(_state_path(thread), busy)
 
 
 def _busy(thread: str) -> bool | None:
     """True = 正在一轮里；False = 闲着；None = 不知道（没装新版 hook，或者「正在忙」记得太久不可信）。"""
-    return activity({"thread_id": thread})["busy"]
+    return signals.read_activity(_state_path(thread))["busy"]
 
 
 def activity(agent: dict) -> dict:
+    from ..export.codex import find_by_thread
+
     thread = agent.get("thread_id")
-    try:
-        state = json.loads(_state_path(thread).read_text(encoding="utf-8")) if thread else {}
-        busy, at = bool(state["busy"]), float(state["at"])
-    except (OSError, ValueError, KeyError, TypeError):
-        busy = at = None
-    if busy and time.time() - at > STATE_STALE:
-        busy = at = None
-    return {"busy": busy, "since": at, "source": "hook"}
+    state = signals.read_activity(_state_path(thread) if thread else None)
+    return state if state["busy"] is not None else signals.transcript_activity(find_by_thread, thread)
 
 
 # ---- hook（Codex 那边调用） ----
@@ -427,12 +419,6 @@ def hook_start() -> None:
         return
     wake_dir().mkdir(parents=True, exist_ok=True)
     signals.cleanup()
-    for f in (wake_dir() / "codex-state").glob("*.json"):  # 一天以前的对话状态没用了
-        try:
-            if time.time() - f.stat().st_mtime > signals.TAKEN_MAX_AGE:
-                f.unlink()
-        except OSError:
-            pass
     sig = signals.path("codex", pid)
     if not sig.exists():
         sig.write_text("", encoding="utf-8")

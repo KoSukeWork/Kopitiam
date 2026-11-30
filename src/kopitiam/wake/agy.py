@@ -39,6 +39,12 @@ def hint(agent: dict) -> str | None:
     return HINT
 
 
+def activity(agent: dict) -> dict:
+    from ..export.agy import find_by_thread
+
+    return signals.transcript_activity(find_by_thread, agent.get("thread_id"))
+
+
 def wake(call) -> str:
     if call.senders == ["user"]:
         return "等你在 agy 窗口里让它读（你自己发的，不弹通知）"

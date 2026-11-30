@@ -28,6 +28,18 @@ def signal_path(pid: int) -> Path:
     return signals.path("claude", pid)
 
 
+def _activity_path(pid: int) -> Path:
+    return wake_dir() / f"claude-{pid}.state.json"
+
+
+def activity(agent: dict) -> dict:
+    from ..export.claude import find_session
+
+    pid = agent.get("pid")
+    state = signals.read_activity(_activity_path(pid) if pid else None)
+    return state if state["busy"] is not None else signals.transcript_activity(find_session, agent.get("cwd"))
+
+
 # ---- 适配器（感知模块那边调用） ----
 
 def check(agent: dict) -> str | None:
@@ -96,6 +108,10 @@ def hook_wake(stdin_text: str, env=os.environ) -> tuple[int, str]:
     # 一次写入可能触发好几次 FileChanged：只交一次
     if not obj or not signals.take(obj["id"]):
         return 0, ""
+    # asyncRewake 可能不经过 UserPromptSubmit。已经记为闲着的话，先转用记录文件判断。
+    path = _activity_path(pid)
+    if signals.read_activity(path)["busy"] is False:
+        signals.write_activity(path, None)
     return 2, str(obj["text"])
 
 
@@ -109,17 +125,28 @@ def hook_prompt(stdin_text: str, env=os.environ) -> None:
         data = json.loads(stdin_text or "{}")
     except ValueError:
         return
+    if not isinstance(data, dict):
+        return
+    pid = _claude_pid(env)
+    if pid is None:
+        return
+    signals.write_activity(_activity_path(pid), True)
     from . import detector  # 要连数据库，用到时再导入，免得拖慢别的 hook
     prompt = data.get("prompt")
     if (data.get("source", "user") != "user" or not isinstance(prompt, str) or not prompt.strip()
             or prompt.lstrip().startswith(detector.WAKE_PREFIX)):
         return
+    detector.user_spoke("claude", pid=pid)
+
+
+def hook_stop(env=os.environ) -> None:
+    """Stop：Claude Code 回完这一轮。"""
     pid = _claude_pid(env)
     if pid is not None:
-        detector.user_spoke("claude", pid=pid)
+        signals.write_activity(_activity_path(pid), False)
 
 
-# ---- 安装：把两个 hook 写进 ~/.claude/settings.json ----
+# ---- 安装：把 hook 写进 ~/.claude/settings.json ----
 
 def settings_path() -> Path:
     base = os.environ.get("CLAUDE_CONFIG_DIR")
@@ -134,6 +161,7 @@ def hook_entries(exe: str) -> dict:
         "CwdChanged": {"hooks": [{"type": "command", "command": exe, "args": ["hook", "claude-cwd"]}]},
         "UserPromptSubmit": {"hooks": [{"type": "command", "command": exe, "args": ["hook", "claude-prompt"],
                                         "async": True}]},
+        "Stop": {"hooks": [{"type": "command", "command": exe, "args": ["hook", "claude-stop"], "async": True}]},
     }
 
 

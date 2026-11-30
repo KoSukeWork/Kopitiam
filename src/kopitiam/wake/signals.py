@@ -8,13 +8,17 @@ wake/<kind>-<agent 进程号>.signal；接收端监视这个文件，读到新�
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 
 from ..config import safe, wake_dir
 
 TAKEN_MAX_AGE = 24 * 3600  # 去重标记留一天
+STATE_STALE = 30 * 60      # 「在跑」太久没有结束事件，可能是中断了
+TRANSCRIPT_ACTIVE = 20    # 记录近 20 秒有写入，只能猜它可能在跑
 
 
 def path(kind: str, pid: int) -> Path:
@@ -87,6 +91,47 @@ def take_typed(pattern: str) -> list[tuple[Path, dict]]:
     return out
 
 
+def write_activity(path: Path, busy: bool | None) -> None:
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"busy": busy, "at": time.time()}), encoding="utf-8")
+    except OSError:
+        pass  # 写状态失败不能影响 agent 正常工作
+
+
+def read_activity(path: Path | None) -> dict:
+    unknown = {"busy": None, "since": None, "source": "hook"}
+    if path is None:
+        return unknown
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        busy, at = state["busy"], float(state["at"])
+        age = time.time() - at
+        if type(busy) is bool and math.isfinite(at) and age >= -1 and (not busy or age <= STATE_STALE):
+            return {"busy": busy, "since": at, "source": "hook"}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return unknown
+
+
+@lru_cache(maxsize=512)
+def _transcript_path(finder, key: str, bucket: int) -> Path | None:
+    # 网页频繁轮询，短时复用查找结果。每次仍查看文件的最新修改时间。
+    return finder(key)
+
+
+def transcript_activity(finder, key: str | None) -> dict:
+    try:
+        path = _transcript_path(finder, key, int(time.monotonic() // 5)) if key else None
+        if path:
+            at = path.stat().st_mtime
+            if 0 <= time.time() - at < TRANSCRIPT_ACTIVE:
+                return {"busy": True, "since": at, "source": "transcript"}
+    except OSError:
+        pass
+    return {"busy": None, "since": None, "source": "transcript"}
+
+
 def cleanup() -> None:
     """删掉已经关掉的 agent 留下的信号文件、一天以前的去重标记。尽力而为。"""
     try:
@@ -100,6 +145,14 @@ def cleanup() -> None:
         for f in list(d.glob("dsh-*.calling.json")) + list(d.glob("dsh-*.wake-*.json")):
             pid = f.name[len("dsh-"):].partition(".")[0]
             if pid.isdigit() and not psutil.pid_exists(int(pid)):
+                f.unlink(missing_ok=True)
+        for pattern in ("claude-*.state.json", "pi-*.state.json", "dsh-*.state-*.json"):
+            for f in d.glob(pattern):
+                pid = f.name.partition(".")[0].rpartition("-")[2]
+                if pid.isdigit() and not psutil.pid_exists(int(pid)):
+                    f.unlink(missing_ok=True)
+        for f in (d / "codex-state").glob("*.json"):
+            if time.time() - f.stat().st_mtime > TAKEN_MAX_AGE:
                 f.unlink(missing_ok=True)
         (d / "dsh-session.txt").unlink(missing_ok=True)  # 以前的 dsh 插件记的会话，现在不用了
         for f in (d / "taken").glob("*"):

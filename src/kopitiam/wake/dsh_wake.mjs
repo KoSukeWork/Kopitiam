@@ -29,9 +29,26 @@ export function apply(ctx) {
   const calling = join(dir, `${prefix}.calling.json`);
   let queue = Promise.resolve(); // kopitiam 的调用排队，一次一个
   const timers = new Map();
+  const states = new Map();
 
   mkdirSync(dir, { recursive: true });
   if (!existsSync(signal)) writeFileSync(signal, ""); // 装好了：可以叫醒
+
+  function markActivity(agent, busy) {
+    const id = agent?.session?.header?.id;
+    if (!id || states.get(id) === busy) return;
+    try {
+      writeFileSync(join(dir, `${prefix}.state-${encodeURIComponent(id)}.json`),
+        JSON.stringify({ busy, at: Date.now() / 1000 }));
+      states.set(id, busy);
+    } catch {
+      // 记不下也不影响会话
+    }
+  }
+
+  ctx.on("agent/status", ({ agent, status }) => {
+    if (status === "running" || status === "idle") markActivity(agent, status === "running");
+  });
 
   const titleOf = (session) => {
     try {
@@ -59,6 +76,7 @@ export function apply(ctx) {
 
   ctx.on("agent/pre-step", (step, next) => {
     const id = step.agent?.session?.header?.id;
+    markActivity(step.agent, true);
     if (id && step.messages?.some(fromUser)) {
       try {
         writeFileSync(join(dir, `${prefix}.typed-${encodeURIComponent(id)}`),
@@ -106,6 +124,8 @@ export function apply(ctx) {
       for (const t of timers.values()) clearTimeout(t);
       remove(signal);
       remove(calling);
+      for (const id of states.keys()) remove(join(dir, `${prefix}.state-${encodeURIComponent(id)}.json`));
+      states.clear();
     };
   }, "kopitiam-wake: watch the wake signal");
 }

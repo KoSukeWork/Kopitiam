@@ -42,6 +42,9 @@ def home(monkeypatch):
     root = Path(tempfile.gettempdir()) / f"kopitiam-test-{uuid.uuid4().hex[:10]}"
     root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("KOPITIAM_HOME", str(root))
+    from kopitiam.export import agy, claude, codex, dsh, pi
+    for adapter in (agy, claude, codex, dsh, pi):
+        monkeypatch.setattr(adapter, "ROOT", root / "agent-logs" / adapter.__name__.rsplit(".", 1)[-1] / "sessions")
     yield root
     monkeypatch.delenv("KOPITIAM_HOME", raising=False)
     # monkeypatch.chdir(home) 要等这里删完才还原；Windows 删不掉当前目录，会留下空目录

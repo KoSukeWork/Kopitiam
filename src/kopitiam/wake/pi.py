@@ -13,6 +13,7 @@ import os
 import shutil
 from pathlib import Path
 
+from ..config import wake_dir
 from . import detector, signals
 
 EXTENSION = Path(__file__).with_name("pi_wake.ts")
@@ -23,6 +24,14 @@ def check(agent: dict) -> str | None:
     if signals.ready("pi", agent):
         return None
     return "pi 没装唤醒扩展（运行 kopitiam setup pi，然后重开 pi）"
+
+
+def activity(agent: dict) -> dict:
+    from ..export.pi import find_session
+
+    pid = agent.get("pid")
+    state = signals.read_activity(wake_dir() / f"pi-{pid}.state.json" if pid else None)
+    return state if state["busy"] is not None else signals.transcript_activity(find_session, agent.get("cwd"))
 
 
 def wake(call) -> None:

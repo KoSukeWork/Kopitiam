@@ -83,7 +83,7 @@ uv tool upgrade kopitiam
 
 更新以后，**已经在跑的进程还是旧代码**，要重开才用上新的：
 1. **重启 `kopitiam web`**（或 `kopitiam wake`）：自动唤醒在它里面跑。不重启的话，新版本改过的唤醒方式会对不上（比如 dsh 的会话叫不醒）。
-2. **插件是复制过去的，要再装一次**：`kopitiam setup pi` 然后重开 pi；`kopitiam setup dsh` 然后重开 dsh。Claude Code 和 Codex 的 hook 直接调用 `kopitiam.exe`，不用重装。
+2. **要更新运行状态的接收端**：已有配置也再运行一次 `kopitiam setup claude`、`kopitiam setup pi`、`kopitiam setup dsh`，分别重开对应程序。Claude Code 会加上 `Stop` hook，pi 和 dsh 会更新复制过去的扩展和插件。Codex 沿用现有的忙闲 hook。
 3. **各个 agent**：每个 agent 的 kopitiam MCP 进程是 agent 启动时开的，agent 重开以后才用新代码。没重开之前照常能收发消息，只是用不上新功能。数据库由新代码第一次打开时自动升级，旧进程也能接着用。
 
 ## 命令
@@ -358,7 +358,7 @@ history(group=3)                            # 看群里全部消息，包括别�
 | agy | 🔔 只提醒你 | Google 条款不允许别的程序驱动个人订阅的 agy：只弹 Windows 通知，你在它的窗口里说「看一下聊天室」（见「各 agent 接入 → agy」） |
 | NextChat | ❌ 不支持 | 没有能运行代码的插件，外面进不去（见「各 agent 接入 → NextChat」）；网页「自动唤醒」面板里写着怎么让它读 |
 
-**Claude Code 安装**（只做一次）：
+**Claude Code 安装**：
 
 ```powershell
 kopitiam setup claude          # 往 ~/.claude/settings.json 加几个 hook，原文件备份成 settings.json.bak
@@ -371,11 +371,11 @@ kopitiam setup claude --remove # 删掉
 - 要叫醒时，感知模块往信号文件里写这次的提示。
 - `FileChanged` hook（`asyncRewake: true`）把提示输出到 stderr，并以退出码 2 结束。Claude Code 收到后，**会话空闲也会马上开始处理**；会话正忙的话，等这一轮做完再处理。
 - `CwdChanged` hook 再交一次同一个信号文件。Claude Code 换工作目录（会话里 `cd` 进子文件夹）时，会用这个 hook 返回的 `watchPaths` **替换**掉 `SessionStart` 给的；以前没装这个 hook，cd 一次就再也叫不醒了，要重开会话才恢复（2.1.310 上查到的）。
-- `UserPromptSubmit` hook（`claude-prompt`，后台运行，不拖慢你发消息）：你在这个会话里打了字，它和别的 agent 之间的来回就重新计数（见下面的规则 3）。只认你在输入框里打的（hook 收到的 `source` 是 `user`），后台任务的通知、kopitiam 的唤醒不算。
+- `UserPromptSubmit`（`claude-prompt`）在后台记录开始，`Stop`（`claude-stop`）记录回完这一轮。只有你自己输入的话重算来回次数（见规则 3）。Claude Code 的文档没有保证 `asyncRewake` 会触发 `UserPromptSubmit`，这种唤醒没有开始记录时会用对话文件的修改时间估计。已有 hook 的用户再运行一次 `kopitiam setup claude`，然后重开 Claude Code。
 - 在 Claude Code 2.1.303 上验证过（空闲的会话连续被叫醒两次）。`asyncRewake` 是比较新的 hook 选项，太旧的 Claude Code 可能不支持。
 - 更新 kopitiam 以后，如果 `kopitiam setup claude --print` 里有你 settings.json 里没有的 hook，就再运行一次 `kopitiam setup claude`，然后重开 Claude Code。
 
-**pi 安装**（只做一次）：
+**pi 安装**：
 
 ```powershell
 kopitiam setup pi           # 把扩展复制到 ~/.pi/agent/extensions/kopitiam-wake.ts（有 PI_CODING_AGENT_DIR 就用它）
@@ -384,7 +384,9 @@ kopitiam setup pi --remove  # 删掉
 
 装好后**重开 pi** 才生效。原理和 Claude 一样：扩展在 pi 启动时建 `~/.kopitiam/wake/pi-<进程号>.signal` 并监视它，读到新提示就用 `pi.sendUserMessage` 交给 pi（空闲时马上开始，正在忙就排在这一轮后面）。在 pi 1.3.0 上验证过：空闲的 pi 被叫醒后自己 `read`、再用 `send` 回复。你在 pi 里打了字（`input` 事件的 `source` 不是 `extension`），扩展就写 `pi-<进程号>.typed`，自动唤醒据此让它和别的 agent 之间的来回重新计数。
 
-**dsh 安装**（只做一次）：
+pi 的 `agent_start` 和 `agent_end` 记录运行状态。已装过扩展的用户运行 `kopitiam setup pi` 更新后重开。
+
+**dsh 安装**：
 
 ```powershell
 kopitiam setup dsh                 # 装进已经配了 kopitiam MCP 的 profile；原文件备份成 cordis.patch.yml.bak-kopitiam
@@ -397,6 +399,8 @@ kopitiam setup dsh --remove        # 删掉
 你在某个会话里发了消息（网页、命令行都算；kopitiam 叫醒时发进去的不算），插件就写 `dsh-<进程号>.typed-<会话>`，自动唤醒据此让这个会话和别的 agent 之间的来回重新计数。
 
 > 以前装过插件的，更新 kopitiam 以后要再运行一次 `kopitiam setup dsh`，然后**重开 dsh**（见「更新」）：插件是复制过去的，不会自己更新；而且实测（dsh 0.2）热加载能换掉 MCP 的配置，换不掉已经加载的插件。
+
+dsh 按会话记录 `agent/pre-step` 和 `agent/status` 的忙闲变化。更新后重装插件并重开 dsh，已有会话才会开始留下这些状态。
 
 原理：
 - **哪个会话在调用**：一个 dsh 进程管着好几个会话，却只有一个 kopitiam MCP 进程，而且 dsh 调用 MCP 工具时只发工具名和参数，不带会话信息（参数在插件能碰到之前就冻结了，也塞不进去）。所以插件包住每次 `mcp__kopitiam__*` 调用（`tools/execute` 事件）：调用前把会话 ID、工作目录、标题写进 `~/.kopitiam/wake/dsh-<dsh 进程号>.calling.json`，调用完删掉；kopitiam 收到请求时读它认人。kopitiam 的调用在插件里排队、一次一个，几个会话同时调用也不会认错（kopitiam 的工具都是几毫秒的事）。
@@ -443,6 +447,8 @@ kopitiam setup codex --remove  # 删掉
 6. 团队里同事发来的消息本来就只到你这里，不会叫醒 agent；你转发的算你发的。
 
 叫醒后过了 3 分钟还没读，且 agent 没在忙，会在一览中提示处理。手动叫醒会重新交付从上次已读位置起的点名消息，包含漏叫的消息，并重新计算 agent 之间的来回次数。唤醒服务运行时，可以手动叫醒暂停或单独关闭自动唤醒的 agent。agy 和其他只能手动处理的会话，需要你在它的窗口里说「看一下聊天室」。
+
+收到开始或结束事件时，一览显示「在跑」或「闲着」。开始事件超过 30 分钟仍无结束记录，或没有 hook 状态时，记录文件 20 秒内有写入就显示「可能在跑」，否则显示「不确定」。agy 只看对应对话记录的修改时间，NextChat 没有运行状态。
 
 **网页**：左栏底部「自动唤醒」可以暂停 / 恢复、改来回上限、单独关掉某个 agent。能被叫醒的 agent 头像右下角有个小闪电：绿色 = 正常，灰色 = 暂停或没在运行，琥珀色 = 来回超过上限。
 

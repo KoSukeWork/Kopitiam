@@ -19,6 +19,7 @@ import json
 import os
 import shutil
 from pathlib import Path
+from urllib.parse import quote
 
 from ..config import safe, wake_dir
 from . import detector, signals
@@ -46,6 +47,18 @@ def check(agent: dict) -> str | None:
     if not agent.get("thread_id"):
         return "还不知道该发给哪个会话：先让要接收消息的那个会话调用一次 kopitiam（比如 whoami）"
     return None
+
+
+def activity(agent: dict) -> dict:
+    from ..export.dsh import find_by_thread
+
+    pid, thread = agent.get("pid"), agent.get("thread_id")
+    path = None
+    if pid and thread:
+        session = quote(thread, safe="!'()*")  # 和插件的 encodeURIComponent 一致
+        path = wake_dir() / f"dsh-{pid}.state-{session}.json"
+    state = signals.read_activity(path)
+    return state if state["busy"] is not None else signals.transcript_activity(find_by_thread, thread)
 
 
 def wake(call) -> None:

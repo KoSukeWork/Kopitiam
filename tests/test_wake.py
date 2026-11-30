@@ -346,7 +346,7 @@ def test_install_creates_settings_file(home):
     settings = home / "new" / "settings.json"
     claude.install(settings, r"C:\x\kopitiam.exe")
     assert set(json.loads(settings.read_text(encoding="utf-8"))["hooks"]) == {"SessionStart", "FileChanged",
-                                                                               "CwdChanged", "UserPromptSubmit"}
+                                                                               "CwdChanged", "UserPromptSubmit", "Stop"}
 
 
 # ---- 网页：总开关、来回上限、每个 agent 的开关 ----
@@ -898,7 +898,8 @@ def test_codex_stop_records_idle_and_busy(codex_room):
     assert codex._busy("thread-1") is True
     codex._set_busy("thread-1", True)
     st = codex._state_path("thread-1")
-    st.write_text(json.dumps({"busy": True, "at": time.time() - codex.STATE_STALE - 1}), encoding="utf-8")
+    from kopitiam.wake.signals import STATE_STALE
+    st.write_text(json.dumps({"busy": True, "at": time.time() - STATE_STALE - 1}), encoding="utf-8")
     assert codex._busy("thread-1") is None  # 「正在忙」记得太久（Codex 中途崩了）：不信它
 
 
@@ -1288,6 +1289,11 @@ const step = (id, ...sources) => handlers["agent/pre-step"](
   () => "step-" + id);
 const steps = [step("s-1", { kind: "user", rpcId: "kopitiam-5-8" }), step("s-2", { kind: "schedule" }),
                step("s/3", { kind: "subagent-settled" }, { kind: "user", rpcId: "web-1" }), step("s-4")];
+const activity = (id) => JSON.parse(readFileSync(join(dir, `${prefix}.state-${encodeURIComponent(id)}.json`), "utf8"));
+const running = activity("s/3").busy;
+handlers["agent/status"]({agent:{session:{header:{id:"s/3"}}}, status:"idle"});
+const idle = activity("s/3").busy;
+const stillRunning = activity("s-2").busy;
 const typed = readdirSync(dir).filter((f) => f.includes(".typed-"))
   .map((f) => ({ file: f.slice(prefix.length), ...JSON.parse(readFileSync(join(dir, f), "utf8")) }));
 const wake = join(dir, `${prefix}.wake-5-9.json`);
@@ -1295,10 +1301,14 @@ writeFileSync(wake + ".tmp", JSON.stringify({ id: "5-9", text: "kopitiam：你�
 renameSync(wake + ".tmp", wake);
 await sleep(500);
 const consumed = !existsSync(wake);
+const manual = join(dir, `${prefix}.wake-5-9-mnew.json`);
+writeFileSync(manual + ".tmp", JSON.stringify({ id: "5-9-mnew", text: "kopitiam：你有 1 条新消息", session: "s-2" }));
+renameSync(manual + ".tmp", manual);
 writeFileSync(join(dir, "dsh-1.wake-7-1.json"), JSON.stringify({ id: "7-1", text: "别的 dsh 的", session: "x" }));
 await sleep(300);
 disposers.forEach((d) => d());
 console.log(JSON.stringify({ name, inject, ready, results, other, seen, left, consumed, prompts, warns, steps, typed,
+  activity: [running, idle, stillRunning], stateRemoved: !readdirSync(dir).some(f => f.includes(".state-")),
   removed: !existsSync(join(dir, `${prefix}.signal`)) }));
 """
 
@@ -1323,7 +1333,10 @@ def test_dsh_plugin_tells_kopitiam_the_session_and_wakes_it(home):
     assert out["left"] is False  # 调用完就删
     assert out["consumed"] is True and out["prompts"] == [
         {"requestId": "kopitiam-5-9", "sessionId": "s-2", "mode": "queue",
+         "content": [{"type": "text", "text": "kopitiam：你有 1 条新消息"}]},
+        {"requestId": "kopitiam-5-9-mnew", "sessionId": "s-2", "mode": "queue",
          "content": [{"type": "text", "text": "kopitiam：你有 1 条新消息"}]}]  # 别的 dsh 进程的不管
+    assert out["activity"] == [True, False, True] and out["stateRemoved"]
     assert out["warns"] == [] and out["removed"] is True
     # 用户自己发的消息才记（kopitiam 交的唤醒、定时任务、子 agent 的结果不算），不挡这一步
     assert out["steps"] == ["step-s-1", "step-s-2", "step-s/3", "step-s-4"]

@@ -81,14 +81,17 @@ def snapshot(*, include_agents: bool = True, wake: dict | None = None) -> dict:
             continue
         agent = dict(row)
         is_online = online[aid]
-        activity = service.activity(agent) if is_online and (include_agents or pending) else None
+        adapter = service.ADAPTERS.get(row["kind"])
+        overdue = row["woken_at"] is not None and now - row["woken_at"] >= WAKE_NEEDS_YOU
+        read_activity = include_agents or (pending and (overdue or hasattr(adapter, "manual_block")))
+        activity = service.activity(agent) if is_online and read_activity else None
         wake_info = (wake["agents"].get(row["name"]) if wake is not None else None)
         reason = service.manual_reason(agent, wake=wake_info, activity_state=activity) if is_online and pending else None
         status, needs = _status(row, pending, online=is_online, running=running, paused=paused,
                                 reason=reason, busy=activity["busy"] if activity else None, now=now)
         needs_you += int(needs)
         if include_agents:
-            open_link = getattr(service.ADAPTERS.get(row["kind"]), "open_link", None)
+            open_link = getattr(adapter, "open_link", None)
             groups = {msg["group_id"]: msg["group_title"] for msg in pending if msg["group_id"] is not None}
             agents.append({
                 "name": row["name"], "kind": row["kind"], "title": titles.get(aid), "cwd": row["cwd"],
