@@ -68,9 +68,11 @@ def apply(files: list[tuple[Path, dict, dict]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         if hookfile.read_object(path) != before:
             raise RuntimeError(f"{path} 已变化，请重新运行 setup")
+        original = path.read_bytes() if path.exists() else b""
+        newline = "\r\n" if b"\r\n" in original else "\n"
         temp = None
         try:
-            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="\n",
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline=newline,
                                              dir=path.parent, delete=False) as stream:
                 temp = Path(stream.name)
                 stream.write(json.dumps(after, ensure_ascii=False, indent=2) + "\n")

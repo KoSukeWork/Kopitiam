@@ -138,7 +138,26 @@ def test_relay_stops_when_presence_releases(relay_env, home, monkeypatch):
     assert not agy.relay_path(THREAD).exists()
 
 
-def test_presence_reflects_a_held_system_lock(home):
+def test_relay_waits_when_presence_cannot_be_verified(relay_env, home, monkeypatch):
+    active = True
+
+    def pause(_):
+        nonlocal active
+        assert agy.relay_path(THREAD).is_file()
+        if active is True:
+            agy.signal_path(THREAD).write_text('{"id":"pending","text":"wait for verification"}', encoding="utf-8")
+            active = None
+        else:
+            assert active is None and not signals.taken("pending")
+            active = False
+
+    monkeypatch.setattr(agy_relay, "sleep", pause)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: active)
+    assert main(["agy-relay"]) == 0
+    assert not (home / "deliveries").exists()
+
+
+def test_presence_reflects_a_held_system_lock(home, monkeypatch):
     path = agy.config_root() / "antigravity-cli" / "presence" / f"{THREAD}.lock"
     assert not agy_relay.presence_locked(THREAD)
     path.parent.mkdir(parents=True)
@@ -147,6 +166,12 @@ def test_presence_reflects_a_held_system_lock(home):
         assert agy_relay._try_lock(handle)
         assert agy_relay.presence_locked(THREAD)
     assert not agy_relay.presence_locked(THREAD)
+
+    def deny(*args, **kwargs):
+        raise PermissionError("test: access denied")
+
+    monkeypatch.setattr(Path, "open", deny)
+    assert agy_relay.presence_locked(THREAD) is None
 
 
 def test_cleanup_removes_stale_files_but_preserves_locked_ones(home):

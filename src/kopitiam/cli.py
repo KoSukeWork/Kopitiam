@@ -202,12 +202,14 @@ def _run_hook(event: str) -> int:
         if event.startswith("agy-"):
             import json
 
-            from .wake import agy
-
+            response = {}
             try:
-                response = agy.hook(event, stdin)
+                data = json.loads(stdin)
+                if isinstance(data, dict) and (event == "agy-stop" or data.get("invocationNum") == 0):
+                    from .wake import agy
+                    response = agy.hook(event, data)
             except Exception:
-                response = {}  # hook 出错时保持 agy 正常工作
+                pass  # hook 出错时保持 agy 正常工作
             sys.stdout.write(json.dumps(response) + "\n")
             return 0
         if event.startswith("codex-"):

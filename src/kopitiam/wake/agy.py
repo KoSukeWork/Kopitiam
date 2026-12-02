@@ -108,12 +108,16 @@ def _record_input(thread: str, data: dict) -> None:
         detector.user_spoke("agy", thread=thread, at=at)
 
 
-def hook(event: str, stdin: str) -> dict:
+def hook(event: str, data: dict) -> dict:
+    busy = event == "agy-pre"
+    if busy and data.get("invocationNum") != 0:
+        return {}
+    thread = conversation_id(data.get("conversationId"))
+    if not thread or data.get("rootConversationId", thread) != thread or not db_path().is_file():
+        return {}
     from .agy_relay import agy_parent, live_lock
 
-    data = json.loads(stdin)
-    thread = conversation_id(data.get("conversationId")) if isinstance(data, dict) else None
-    if not thread or data.get("rootConversationId", thread) != thread or not db_path().is_file() or agy_parent() is None:
+    if agy_parent() is None:
         return {}
     with closing(db.connect()) as c:
         identity = c.execute("SELECT 1 FROM agents WHERE kind='agy' AND thread_id=? "
@@ -122,9 +126,8 @@ def hook(event: str, stdin: str) -> dict:
         return {}
 
     # Stop 表示模型退出执行循环。后台 relay 仍在运行时，fullyIdle 可能是 false。
-    busy = event == "agy-pre"
     signals.write_activity(activity_path(thread), busy)
-    if not busy or data.get("invocationNum") != 0:
+    if not busy:
         return {}
     _record_input(thread, data)
     if live_lock(thread):

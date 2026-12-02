@@ -32,19 +32,20 @@ def authorize():
 
 
 def test_pre_invocation_requires_registered_conversation_and_exact_permission(hook_input, monkeypatch):
-    assert agy.hook("agy-pre", json.dumps(hook_input)) == {}
+    assert agy.hook("agy-pre", hook_input) == {}
     authorize()
-    assert agy.hook("agy-pre", json.dumps(hook_input | {"conversationId": "child-agent"})) == {}
+    assert agy.hook("agy-pre", hook_input | {"conversationId": "child-agent"}) == {}
     assert not agy.activity_path("child-agent").exists()
     monkeypatch.setattr(agy_relay, "live_lock", lambda _: {"pid": 42})
-    assert agy.hook("agy-pre", json.dumps(hook_input)) == {}
+    assert agy.hook("agy-pre", hook_input) == {}
     assert not list(agy.relay_path(THREAD).parent.glob("*.prompted"))
 
 
 def test_pre_invocation_prompts_in_system_message_and_cools_down(hook_input):
     authorize()
-    assert agy.hook("agy-pre", json.dumps(hook_input | {"invocationNum": 1})) == {}
-    event = json.dumps(hook_input)
+    assert agy.hook("agy-pre", hook_input | {"invocationNum": 1}) == {}
+    assert not agy.activity_path(THREAD).exists()
+    event = hook_input
     result = agy.hook("agy-pre", event)
     prompt = result["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "`kopitiam agy-relay`" in prompt and agy.RELAY_PERMISSION in prompt
@@ -57,9 +58,9 @@ def test_pre_invocation_prompts_in_system_message_and_cools_down(hook_input):
 
 
 def test_stop_records_idle_even_while_the_relay_runs(hook_input):
-    assert agy.hook("agy-pre", json.dumps(hook_input)) == {}
+    assert agy.hook("agy-pre", hook_input) == {}
     assert signals.read_activity(agy.activity_path(THREAD))["busy"] is True
-    assert agy.hook("agy-stop", json.dumps(hook_input | {"hookEventName": "Stop", "fullyIdle": False})) == {}
+    assert agy.hook("agy-stop", hook_input | {"hookEventName": "Stop", "fullyIdle": False}) == {}
     assert signals.read_activity(agy.activity_path(THREAD))["busy"] is False
 
 
@@ -74,12 +75,12 @@ def test_only_transcript_user_input_resets_the_round_count(hook_input, home, mon
     transcript.write_text("\n".join(map(json.dumps, [user, models, wake])), encoding="utf-8")
     spoke = []
     monkeypatch.setattr(detector, "user_spoke", lambda kind, **kw: spoke.append((kind, kw)))
-    assert agy.hook("agy-pre", json.dumps(event)) == {}
+    assert agy.hook("agy-pre", event) == {}
     assert spoke == []
 
     with transcript.open("a", encoding="utf-8") as stream:
         stream.write("\n" + json.dumps(user | {"step_index": 11}) + "\n")
-    assert agy.hook("agy-pre", json.dumps(event | {"initialNumSteps": 12})) == {}
+    assert agy.hook("agy-pre", event | {"initialNumSteps": 12}) == {}
     assert spoke == [("agy", {"thread": THREAD, "at": now.timestamp()})]
 
 
@@ -87,7 +88,7 @@ def test_fallback_detects_changes_to_last_user_input(hook_input, monkeypatch):
     spoke = []
     monkeypatch.setattr(detector, "user_spoke", lambda *args, **kwargs: spoke.append(kwargs))
     for text in ("initial", "initial", "changed"):
-        agy.hook("agy-pre", json.dumps(hook_input | {"lastUserInput": text}))
+        agy.hook("agy-pre", hook_input | {"lastUserInput": text})
     assert spoke == [{"thread": THREAD, "at": None}]
     assert (agy.relay_path(THREAD).parent / f"agy-{THREAD}.input").read_text(encoding="utf-8") != "changed"
 

@@ -12,9 +12,9 @@ EXE = r"C:\Program Files\Kopitiam\kopitiam.exe"
 OTHER_RULE = "command(regex:^git status$)"
 
 
-def write_json(path, data):
+def write_json(path, data, newline="\n"):
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline=newline)
 
 
 @pytest.fixture
@@ -22,7 +22,7 @@ def agy_configs(monkeypatch):
     monkeypatch.setattr("shutil.which", lambda program: EXE if program == "kopitiam" else None)
     monkeypatch.setattr(hookfile, "exe_path", lambda: EXE)
     write_json(agy_setup.mcp_path(), {"mcpServers": {"kopitiam": {"command": EXE}, "other": {}}})
-    write_json(agy_setup.hooks_path(), {"herdr": HERDR})
+    write_json(agy_setup.hooks_path(), {"herdr": HERDR}, newline="\r\n")
     write_json(agy.settings_path(), {"theme": "深色", "permissions": {"allow": [OTHER_RULE], "deny": ["write_file"]}})
     paths = [agy_setup.mcp_path(), agy_setup.hooks_path(), agy.settings_path()]
     return {path: path.read_bytes() for path in paths}
@@ -50,6 +50,8 @@ def test_batch_setup_and_remove_preserve_unrelated_agy_settings(agy_configs, cap
         "allow": [OTHER_RULE, agy.RELAY_PERMISSION], "deny": ["write_file"],
     }}
     assert b"\r\n" not in settings.read_bytes()
+    assert b"\r\n" in hooks.read_bytes()
+    assert b"\n" not in hooks.read_bytes().replace(b"\r\n", b"")
     for p in (hooks, settings):
         assert p.with_suffix(".json.bak").read_bytes() == agy_configs[p]
     assert agy_setup.mcp_path().read_bytes() == agy_configs[agy_setup.mcp_path()]

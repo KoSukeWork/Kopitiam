@@ -66,14 +66,28 @@ def _try_lock(handle: BinaryIO) -> bool:
     return True
 
 
-def presence_locked(thread: str) -> bool:
-    """agy 打开的对话会锁住自己的 presence 文件。检查不创建任何文件。"""
+def _unlock(handle: BinaryIO) -> None:
+    if os.name == "nt":
+        import msvcrt
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def presence_locked(thread: str) -> bool | None:
+    """agy 打开的对话会锁住 presence 文件。无法确定时返回 None。"""
     path = agy.config_root() / "antigravity-cli" / "presence" / f"{thread}.lock"
     try:
         with path.open("rb") as handle:
-            return not _try_lock(handle)
-    except OSError:
+            if not _try_lock(handle):
+                return True
+            _unlock(handle)
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
+    return False
 
 
 @contextmanager
@@ -83,7 +97,10 @@ def _registry_lock(folder: Path):
         for _ in range(20):
             handle.seek(0)
             if _try_lock(handle):
-                yield
+                try:
+                    yield
+                finally:
+                    _unlock(handle)
                 return
             sleep(0.05)
         raise RuntimeError("agy relay 注册锁正在使用")
@@ -127,8 +144,11 @@ def _listen(exe: Path, thread: str, parent: psutil.Process, lock_path: Path) -> 
     os.replace(tmp, lock_path)
     print("agy relay 已启动。", flush=True)
     try:
-        while parent.is_running() and _read_lock(lock_path) == lock and presence_locked(thread):
-            body = signals.read(signal)
+        while parent.is_running() and _read_lock(lock_path) == lock:
+            present = presence_locked(thread)
+            if present is False:
+                break
+            body = signals.read(signal) if present else None
             if (body and isinstance(body["text"], str) and parent.is_running() and _read_lock(lock_path) == lock
                     and presence_locked(thread) and signals.take(body["id"])):
                 _send(exe, thread, body["text"])
@@ -163,7 +183,7 @@ def run() -> int:
                 if not _try_lock(handle) or live_lock(thread):
                     print("agy relay 已在运行。", flush=True)
                     return 0
-            if not presence_locked(thread):
+            if presence_locked(thread) is False:
                 print("agy relay：当前对话没有打开。", file=sys.stderr)
                 return 1
             _listen(exe, thread, parent, lock_path)
