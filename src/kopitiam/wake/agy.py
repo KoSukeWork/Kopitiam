@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import time
 from contextlib import closing
 from datetime import datetime
@@ -20,6 +19,7 @@ from pathlib import Path
 from .. import db
 from ..config import db_path, wake_dir
 from . import detector, hookfile, notify, signals
+from .agy_markers import claimed_path, conversation_id
 
 HINT = "这个 agy 对话的唤醒 relay 未运行。收到点名消息时会提醒你到终端说「看一下聊天室」。"
 RELAY_COMMAND = "kopitiam agy-relay"
@@ -42,11 +42,6 @@ def settings_path() -> Path:
     return config_root() / "antigravity-cli" / "settings.json"
 
 
-def conversation_id(value: object) -> str | None:
-    # 对话 ID 直接用作文件名，不把不同 ID 改写成同一个路径。
-    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value) else None
-
-
 def signal_path(thread: str) -> Path:
     return wake_dir() / f"agy-{thread}.signal"
 
@@ -57,6 +52,10 @@ def relay_path(thread: str) -> Path:
 
 def activity_path(thread: str) -> Path:
     return wake_dir() / f"agy-{thread}.state.json"
+
+
+def prompted_path(thread: str) -> Path:
+    return wake_dir() / f"agy-{thread}.prompted"
 
 
 def _turn_input(path: Path, step: int) -> tuple[bool, float | None] | None:
@@ -110,10 +109,18 @@ def _record_input(thread: str, data: dict) -> None:
 
 def hook(event: str, data: dict) -> dict:
     busy = event == "agy-pre"
-    if busy and data.get("invocationNum") != 0:
-        return {}
+    first = data.get("invocationNum") == 0
     thread = conversation_id(data.get("conversationId"))
-    if not thread or data.get("rootConversationId", thread) != thread or not db_path().is_file():
+    if not thread or data.get("rootConversationId", thread) != thread:
+        return {}
+    if busy:
+        # 同一个认领标记只能被一次 PreInvocation 取走。
+        try:
+            claimed_path(thread).unlink()
+        except FileNotFoundError:
+            if not first:
+                return {}
+    if not db_path().is_file():
         return {}
     from .agy_relay import agy_parent, live_lock
 
@@ -129,7 +136,8 @@ def hook(event: str, data: dict) -> dict:
     signals.write_activity(activity_path(thread), busy)
     if not busy:
         return {}
-    _record_input(thread, data)
+    if first:
+        _record_input(thread, data)
     if live_lock(thread):
         return {}
     permissions = hookfile.read_object(settings_path()).get("permissions", {})
@@ -137,7 +145,7 @@ def hook(event: str, data: dict) -> dict:
     if not isinstance(allow, list) or RELAY_PERMISSION not in allow:
         return {}
 
-    prompted = wake_dir() / f"agy-{thread}.prompted"
+    prompted = prompted_path(thread)
     try:
         if time.time() - prompted.stat().st_mtime < PROMPT_INTERVAL:
             return {}
@@ -228,7 +236,7 @@ def cleanup() -> None:
             cleanup_relay(thread)
         except (OSError, RuntimeError):
             continue
-    for suffix in (".state.json", ".input", ".prompted"):
+    for suffix in (".state.json", ".input", ".prompted", ".claimed"):
         for path in folder.glob(f"agy-*{suffix}"):
             try:
                 if time.time() - path.stat().st_mtime > signals.TAKEN_MAX_AGE:

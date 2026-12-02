@@ -144,6 +144,10 @@ def _listen(exe: Path, thread: str, parent: psutil.Process, lock_path: Path) -> 
     os.replace(tmp, lock_path)
     print("agy relay 已启动。", flush=True)
     try:
+        try:
+            agy.prompted_path(thread).unlink(missing_ok=True)
+        except OSError:
+            pass  # 清不掉时仍可接收唤醒，冷却会自行过期。
         while parent.is_running() and _read_lock(lock_path) == lock:
             present = presence_locked(thread)
             if present is False:

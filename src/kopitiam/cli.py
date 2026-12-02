@@ -205,9 +205,14 @@ def _run_hook(event: str) -> int:
             response = {}
             try:
                 data = json.loads(stdin)
-                if isinstance(data, dict) and (event == "agy-stop" or data.get("invocationNum") == 0):
-                    from .wake import agy
-                    response = agy.hook(event, data)
+                if isinstance(data, dict):
+                    run_hook = event == "agy-stop" or data.get("invocationNum") == 0
+                    if not run_hook:
+                        from .wake.agy_markers import claim_pending
+                        run_hook = claim_pending(data.get("conversationId"))
+                    if run_hook:
+                        from .wake import agy
+                        response = agy.hook(event, data)
             except Exception:
                 pass  # hook 出错时保持 agy 正常工作
             sys.stdout.write(json.dumps(response) + "\n")

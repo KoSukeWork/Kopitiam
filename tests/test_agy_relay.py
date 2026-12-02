@@ -55,6 +55,8 @@ def test_relay_with_executable_stub_takes_messages_once(relay_env, home, monkeyp
     path = agy.relay_path(THREAD)
     signal = agy.signal_path(THREAD)
     path.parent.mkdir()
+    prompted = agy.prompted_path(THREAD)
+    prompted.touch()
     stale = {"pid": os.getpid(), "agy_pid": 12, "started": psutil.Process().create_time() - 100}
     path.write_text(json.dumps(stale), encoding="utf-8")
     signal.write_text('{"id":"old","text":"stale"}', encoding="utf-8")
@@ -63,6 +65,7 @@ def test_relay_with_executable_stub_takes_messages_once(relay_env, home, monkeyp
 
     def tick(seconds):
         assert seconds == 0.5
+        assert not prompted.exists()
         assert json.loads(path.read_text(encoding="utf-8")) == {
             "pid": os.getpid(), "agy_pid": relay_env.pid, "started": psutil.Process().create_time(),
         }

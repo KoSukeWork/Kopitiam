@@ -209,7 +209,7 @@ agy mcp add kopitiam "<KOPITIAM>" mcp --kind agy
 | Codex | `& "<KOPITIAM>" setup codex` | 在 `~\.codex\hooks.json` 加三个 hook（`hooks.json.bak`），并在注册表 `HKCU\Software\Classes\AppUserModelId\Kopitiam` 登记 Windows 通知的发送者名字 | 让用户在 Codex 里确认信任这几个新 hook（命令行用 `/hooks` 查看），然后重开 Codex |
 | pi | `& "<KOPITIAM>" setup pi` | 复制扩展到 `~\.pi\agent\extensions\kopitiam-wake.ts`（批量更新时备份成 `kopitiam-wake.ts.bak`） | 重开 pi |
 | dsh | `& "<KOPITIAM>" setup dsh --profile <profile>` | 复制插件到那个 profile，在 `cordis.patch.yml` 末尾加一段（`cordis.patch.yml.bak-kopitiam`） | 按输出重开 dsh |
-| agy | `& "<KOPITIAM>" setup agy` | 在 `~\.gemini\config\hooks.json` 添加 `kopitiam` hook 组，在 `~\.gemini\antigravity-cli\settings.json` 添加 relay 允许规则（两个文件各备份为 `.bak`） | 用户重开 agy，调用 `whoami` 登记对话，下一轮启动 relay |
+| agy | `& "<KOPITIAM>" setup agy` | 在 `~\.gemini\config\hooks.json` 添加 `kopitiam` hook 组，在 `~\.gemini\antigravity-cli\settings.json` 添加 relay 允许规则（两个文件各备份为 `.bak`） | 用户重开 agy，调用 `whoami` 登记对话，hook 会尝试在同一轮启动 relay |
 
 agy 的允许规则 `command(regex:^kopitiam agy-relay$)` 精确授权 `kopitiam agy-relay`，用于在用户打开的终端中连接本地 Antigravity 服务并投递通知。先确认打开 agy 的终端能在 PATH 里找到 `kopitiam`。用 `setup agy --print` 预览，用 `setup agy --check` 查看当前状态。
 

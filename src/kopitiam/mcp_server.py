@@ -13,6 +13,7 @@ from mcp.server.fastmcp import FastMCP
 
 from . import db
 from .db import Chat
+from .wake.agy_markers import mark_claimed
 
 INSTRUCTIONS = """本地聊天室，用于和其他 coding agent 及用户沟通。
 - 只有用户让你看聊天室/发消息，或者收到「kopitiam：你有 N 条新消息…」的唤醒提示时，才调用 read/send；不要自己轮询。
@@ -96,6 +97,8 @@ def _me() -> int:
                 from .wake.codex import cli_window
                 pid = cli_window([cwd, os.getcwd()]) or os.getpid()
             _BY_THREAD[tid] = db.claim_thread(_KIND, tid, cwd, pid=pid, host=_HOST_TAG)
+            if _KIND == "agy":
+                mark_claimed(tid)
         if title and _TITLES.get(tid) != title:  # dsh 的会话标题（第一句话以后才生成，之后还可能改）
             db.set_title(_BY_THREAD[tid], title)
             _TITLES[tid] = title
@@ -107,6 +110,8 @@ def _me() -> int:
         # 共用一个身份：记下最近用过 kopitiam 的对话，自动唤醒和导出记录时用
         db.set_thread(_ME, tid)
         _THREAD = tid
+        if _KIND == "agy":
+            mark_claimed(tid)
     return _ME
 
 
@@ -184,6 +189,10 @@ def _switch(me: int, name: str | None) -> str:
         for tid, agent_id in _BY_THREAD.items():
             if agent_id == me:
                 _BY_THREAD[tid] = new
+        if _KIND == "agy":
+            bound = _row(new)
+            if bound is not None:
+                mark_claimed(bound["thread_id"])
         text += "\n" + chat.whoami(new)
     return text
 

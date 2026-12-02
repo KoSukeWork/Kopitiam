@@ -12,6 +12,7 @@ import pytest
 from kopitiam import db
 from kopitiam.cli import main
 from kopitiam.wake import agy, agy_relay, detector, signals
+from kopitiam.wake.agy_markers import claimed_path, mark_claimed
 
 THREAD = "already-registered"
 
@@ -97,3 +98,31 @@ def test_hook_cli_replies_with_empty_json_on_bad_input(monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"not JSON")))
     assert main(["hook", "agy-pre"]) == 0
     assert json.loads(capsys.readouterr().out) == {}
+
+
+def test_hook_cli_skips_adapter_for_later_invocations_without_claim(monkeypatch, capsys):
+    called = []
+    monkeypatch.setattr(agy, "hook", lambda *args: called.append(args) or {"unexpected": True})
+    data = json.dumps({"conversationId": THREAD, "invocationNum": 1}).encode("utf-8")
+    monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(data)))
+    assert main(["hook", "agy-pre"]) == 0
+    assert json.loads(capsys.readouterr().out) == {}
+    assert called == []
+
+
+def test_first_invocation_consumes_claim_even_without_permission(hook_input):
+    mark_claimed(THREAD)
+    assert claimed_path(THREAD).is_file()
+    assert agy.hook("agy-pre", hook_input) == {}
+    assert not claimed_path(THREAD).exists()
+
+
+def test_cleanup_expires_old_claim_markers(home):
+    mark_claimed(THREAD)
+    mark_claimed("recent-thread")
+    old = claimed_path(THREAD)
+    expired = time.time() - signals.TAKEN_MAX_AGE - 1
+    os.utime(old, (expired, expired))
+    agy.cleanup()
+    assert not old.exists()
+    assert claimed_path("recent-thread").is_file()

@@ -1,16 +1,20 @@
 """agy（Antigravity CLI）的会话身份、relay 分流和通知回退。"""
 from __future__ import annotations
 
+import io
+import json
 import os
+import sys
 from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 from kopitiam import db, mcp_server
-from kopitiam.cli import build_parser
+from kopitiam.cli import build_parser, main
 from kopitiam.config import wake_dir
 from kopitiam.wake import agy, agy_relay, detector, service
+from kopitiam.wake.agy_markers import claimed_path
 
 
 @pytest.fixture
@@ -51,12 +55,40 @@ def test_metadata_uses_root_conversation_then_conversation_id(home, mcp_identity
     assert mcp_server.start("agy") is None
     meta.update({"antigravity.google/root_conversation_id": "root", "antigravity.google/conversation_id": "child-a"})
     first = mcp_server._me()
+    assert claimed_path("root").is_file()
+    claimed_path("root").unlink()
     meta["antigravity.google/conversation_id"] = "child-b"  # 子 agent：归到主对话
     assert mcp_server._me() == first
+    assert not claimed_path("root").exists()
     assert _row(first)["thread_id"] == "root" and _row(first)["host"] is None and _row(first)["cwd"] == str(home)
     meta.pop("antigravity.google/root_conversation_id")
     second = mcp_server._me()
     assert second != first and _row(second)["thread_id"] == "child-b"
+    assert claimed_path("child-b").is_file()
+
+
+def test_first_tool_claim_reaches_the_hook_in_the_same_turn(mcp_identity, monkeypatch, capsys):
+    thread = "first-tool-call"
+    mcp_server.start("agy")
+    monkeypatch.setattr(mcp_server, "_request_thread", lambda: (thread, None, None))
+    monkeypatch.setattr(agy_relay, "agy_parent", lambda: object())
+    monkeypatch.setattr(agy_relay, "live_lock", lambda _: None)
+    settings = agy.settings_path()
+    settings.parent.mkdir(parents=True)
+    settings.write_text(json.dumps({"permissions": {"allow": [agy.RELAY_PERMISSION]}}), encoding="utf-8")
+    spoke = []
+    monkeypatch.setattr(detector, "user_spoke", lambda *args, **kwargs: spoke.append(kwargs))
+
+    assert "agy@" in mcp_server.whoami()
+    assert claimed_path(thread).is_file()
+    data = {"conversationId": thread, "rootConversationId": thread, "invocationNum": 1, "lastUserInput": "whoami"}
+    for expected in ({"injectSteps": [{"systemMessage": {"systemMessage": agy.RELAY_PROMPT}}]}, {}):
+        monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(json.dumps(data).encode("utf-8"))))
+        assert main(["hook", "agy-pre"]) == 0
+        assert json.loads(capsys.readouterr().out) == expected
+        assert not claimed_path(thread).exists()
+    assert spoke == []
+    assert not (wake_dir() / f"agy-{thread}.input").exists()
 
 
 @pytest.fixture

@@ -458,7 +458,7 @@ kopitiam setup agy --remove  # 移除 hook 和允许规则，按提示重开终�
 
 安装会备份 `~/.gemini/config/hooks.json` 和 `~/.gemini/antigravity-cli/settings.json` 为 `.bak`。前者添加 `kopitiam` hook 组，后者在 `permissions.allow` 中加入 `command(regex:^kopitiam agy-relay$)`。这条规则授权的命令是 `kopitiam agy-relay`，由用户打开的 agy 在终端对话中启动，用于连接本地 Antigravity 服务并投递聊天室通知。
 
-重开 agy 后，先在那个对话里让它调用一次 `whoami`。下一轮启动 relay 时首条回复可能多等约 30 秒。relay 会显示为常驻后台任务，想暂停可在 agy 里停止该任务。保持 agy 的默认 agent。社区实测自定义 agent 可能按 4 倍计量。
+重开 agy 后，先在那个对话里让它调用一次 `whoami`。hook 会尝试在登记身份的同一轮启动 relay，首次启动时回复可能多等约 30 秒。relay 会显示为常驻后台任务，想暂停可在 agy 里停止该任务。保持 agy 的默认 agent。社区实测自定义 agent 可能按 4 倍计量。
 
 侧栏闪电表示这个对话可以自动唤醒，铃铛表示当前会回退到通知。通知每批一次，agy 读完自动收起。你自己发的消息在通知回退时无需弹窗，可直接到终端说「看一下聊天室」。
 
