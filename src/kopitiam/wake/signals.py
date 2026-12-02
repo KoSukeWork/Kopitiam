@@ -153,6 +153,8 @@ def cleanup() -> None:
         import psutil
         d = wake_dir()
         for f in d.glob("*-*.signal"):
+            if f.name.startswith("agy-"):  # agy 按对话 ID 命名，末段数字也不是进程号
+                continue
             pid = f.stem.rpartition("-")[2]
             if pid.isdigit() and not psutil.pid_exists(int(pid)):
                 f.unlink(missing_ok=True)

@@ -11,6 +11,7 @@ agy 再用 kopitiam 的 MCP 工具去读。不碰 agy 的进程、不写它的�
 from __future__ import annotations
 
 import json
+import re
 from contextlib import closing
 from pathlib import Path
 
@@ -21,6 +22,19 @@ from . import notify, signals
 NOTIFY_ONLY = True  # 网页据此显示铃铛、写「只提醒你」，不显示成「会被自动唤醒」
 HINT = ("agy 不能自动唤醒（Google 不允许别的程序驱动个人订阅的 agy）：收到点名消息时弹通知提醒你，"
         "你在它的窗口里说「看一下聊天室」，它才去读")
+
+
+def conversation_id(value: object) -> str | None:
+    # 对话 ID 直接用作文件名，不把不同 ID 改写成同一个路径。
+    return value if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", value) else None
+
+
+def signal_path(thread: str) -> Path:
+    return wake_dir() / f"agy-{thread}.signal"
+
+
+def relay_path(thread: str) -> Path:
+    return wake_dir() / f"agy-relay-{thread}.json"
 
 
 def _marker(agent_id: int) -> Path:

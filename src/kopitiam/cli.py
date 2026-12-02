@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--no-wake", action="store_true", help="这次不运行自动唤醒")
 
     sub.add_parser("wake", help="单独运行自动唤醒（不开网页时用；开着 kopitiam web 就不需要）")
+    sub.add_parser("agy-relay", help="在 agy 对话内接收自动唤醒（由 agy 启动）")
 
     ps = sub.add_parser("setup", help="给 agent 安装自动唤醒需要的配置")
     ps.add_argument("agent", nargs="?", choices=["claude", "codex", "dsh", "pi"],
@@ -70,6 +71,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run_export(args)
     if args.cmd == "wake":
         return _run_wake()
+    if args.cmd == "agy-relay":
+        from .wake.agy_relay import run
+        return run()
     if args.cmd == "setup":
         if args.check and (args.agent or args.remove or args.print_only or args.profile):
             parser.error("setup --check 请单独使用")
