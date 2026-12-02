@@ -149,12 +149,10 @@ def _listen(exe: Path, thread: str, parent: psutil.Process, lock_path: Path) -> 
         except OSError:
             pass  # 清不掉时仍可接收唤醒，冷却会自行过期。
         while parent.is_running() and _read_lock(lock_path) == lock:
-            present = presence_locked(thread)
-            if present is False:
-                break
-            body = signals.read(signal) if present else None
+            # /resume 切走后保留后台任务，避免任务结束通知在旧对话启动一轮。
+            body = signals.read(signal) if presence_locked(thread) is True else None
             if (body and isinstance(body["text"], str) and parent.is_running() and _read_lock(lock_path) == lock
-                    and presence_locked(thread) and signals.take(body["id"])):
+                    and presence_locked(thread) is True and signals.take(body["id"])):
                 _send(exe, thread, body["text"])
             sleep(POLL_INTERVAL)
     finally:

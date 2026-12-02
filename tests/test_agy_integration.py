@@ -24,16 +24,24 @@ def wait_for(predicate, child):
     raise AssertionError("relay did not handle the wake request in time")
 
 
-def test_terminal_relay_receives_named_wake_and_stops_on_conversation_switch(home, toasts):
+def test_terminal_relay_pauses_and_resumes_on_conversation_switch(home, toasts):
     thread = "test-session-old"
     presence = agy.config_root() / "antigravity-cli" / "presence"
     presence.mkdir(parents=True)
     launcher = home / "kopitiam.py"
     launcher.write_text(
         "import os, psutil\n"
+        "from pathlib import Path\n"
         "from kopitiam.cli import main\n"
         "from kopitiam.wake import agy_relay\n"
         "agy_relay.agy_parent = lambda: psutil.Process(int(os.environ['TEST_AGY_PID']))\n"
+        "presence_locked = agy_relay.presence_locked\n"
+        "def observe_presence(thread):\n"
+        "    present = presence_locked(thread)\n"
+        "    if present is False:\n"
+        "        Path('paused').touch()\n"
+        "    return present\n"
+        "agy_relay.presence_locked = observe_presence\n"
         "raise SystemExit(main())\n", encoding="utf-8",
     )
     delivery = home / "delivery.json"
@@ -53,8 +61,9 @@ def test_terminal_relay_receives_named_wake_and_stops_on_conversation_switch(hom
         name = connection.execute("SELECT name FROM agents WHERE id=?", (recipient,)).fetchone()["name"]
     detector.scan(service.check)
     child = None
+    focus = presence / f"{thread}.lock"
     try:
-        with (presence / f"{thread}.lock").open("a+b") as handle:
+        with focus.open("a+b") as handle:
             assert agy_relay._try_lock(handle)
             child = subprocess.Popen([sys.executable, "-P", str(launcher), "agy-relay"], cwd=home, env=env,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -67,12 +76,33 @@ def test_terminal_relay_receives_named_wake_and_stops_on_conversation_switch(hom
             command, convo, text = json.loads(delivery.read_text(encoding="utf-8"))
             assert (command, convo, text) == ("send-message", thread, call.text)
             assert signals.taken(call.wake_id) and not toasts
+            relay = agy_relay.live_lock(thread)
+            db.Chat().read(recipient)
+            agy_relay._unlock(handle)
 
-        # 模拟切换会话后 agy 进程还活着，但是旧会话的 presence 锁已经释放。
-        assert child.wait(timeout=10) == 0
+        wait_for((home / "paused").is_file, child)
         assert not agy.relay_ready(thread, os.getpid())
-        assert not agy.signal_path(thread).exists()
+        assert relay and agy_relay.live_lock(thread) == relay
         assert service.overview()["agents"][name]["notify_only"]
+        db.Chat().send(sender, "切走期间只提醒用户", to=[name])
+        (away, error), = service.run_once()
+        assert away.agent_id == recipient and error is None and len(toasts) == 1
+        assert signals.read(agy.signal_path(thread))["id"] == call.wake_id
+        assert not signals.taken(away.wake_id)
+        db.Chat().read(recipient)
+        delivery.unlink()
+
+        with focus.open("a+b") as handle:
+            wait_for(lambda: agy_relay._try_lock(handle), child)
+            assert agy.relay_ready(thread, os.getpid())
+            assert agy_relay.live_lock(thread) == relay
+            assert not service.overview()["agents"][name]["notify_only"]
+            db.Chat().send(sender, "切回来后由原来的 relay 交付", to=[name])
+            (resumed, error), = service.run_once()
+            assert resumed.agent_id == recipient and error is None
+            wait_for(delivery.is_file, child)
+            assert json.loads(delivery.read_text(encoding="utf-8")) == ["send-message", thread, resumed.text]
+            assert signals.taken(resumed.wake_id) and len(toasts) == 1
     finally:
         if child is not None and child.poll() is None:
             child.terminate()

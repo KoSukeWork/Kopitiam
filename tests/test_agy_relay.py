@@ -126,38 +126,40 @@ def test_signal_cleanup_does_not_treat_agy_conversation_as_pid(home, monkeypatch
     assert signal.exists() and not other.exists()
 
 
-def test_relay_stops_when_presence_releases(relay_env, home, monkeypatch):
-    active = True
-
-    def switched(_):
-        nonlocal active
-        agy.signal_path(THREAD).write_text('{"id":"pending","text":"do not deliver"}', encoding="utf-8")
-        active = False  # agy 进程还活着，已经换了对话
-
-    monkeypatch.setattr(agy_relay, "sleep", switched)
-    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: active)
-    assert main(["agy-relay"]) == 0
-    assert not (home / "deliveries").exists() and not signals.taken("pending")
+def test_relay_refuses_to_start_for_background_conversation(relay_env, monkeypatch, capsys):
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: False)
+    assert main(["agy-relay"]) == 1
+    assert "当前对话没有打开" in capsys.readouterr().err
     assert not agy.relay_path(THREAD).exists()
+    assert not agy.signal_path(THREAD).exists()
 
 
-def test_relay_waits_when_presence_cannot_be_verified(relay_env, home, monkeypatch):
+@pytest.mark.parametrize("absent", [False, None])
+def test_relay_pauses_until_presence_returns(relay_env, home, monkeypatch, absent):
     active = True
+    phases = iter(("leave", "return", "finish"))
 
-    def pause(_):
+    def tick(_):
         nonlocal active
         assert agy.relay_path(THREAD).is_file()
-        if active is True:
+        phase = next(phases)
+        if phase == "leave":
             agy.signal_path(THREAD).write_text('{"id":"pending","text":"wait for verification"}', encoding="utf-8")
-            active = None
+            active = absent
+        elif phase == "return":
+            assert not signals.taken("pending") and not (home / "deliveries").exists()
+            active = True
         else:
-            assert active is None and not signals.taken("pending")
-            active = False
+            assert signals.taken("pending")
+            relay_env.running = False
 
-    monkeypatch.setattr(agy_relay, "sleep", pause)
+    monkeypatch.setattr(agy_relay, "sleep", tick)
     monkeypatch.setattr(agy_relay, "presence_locked", lambda _: active)
     assert main(["agy-relay"]) == 0
-    assert not (home / "deliveries").exists()
+    assert [json.loads(line) for line in (home / "deliveries").read_text(encoding="utf-8").splitlines()] == [
+        ["send-message", THREAD, "wait for verification"],
+    ]
+    assert not agy.relay_path(THREAD).exists()
 
 
 def test_presence_reflects_a_held_system_lock(home, monkeypatch):

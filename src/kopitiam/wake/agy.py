@@ -21,7 +21,7 @@ from ..config import db_path, wake_dir
 from . import detector, hookfile, notify, signals
 from .agy_markers import claimed_path, conversation_id
 
-HINT = "这个 agy 对话的唤醒 relay 未运行。收到点名消息时会提醒你到终端说「看一下聊天室」。"
+HINT = "这个 agy 对话的唤醒 relay 未就绪。收到点名消息时会提醒你到终端说「看一下聊天室」。"
 RELAY_COMMAND = "kopitiam agy-relay"
 RELAY_PERMISSION = f"command(regex:^{RELAY_COMMAND}$)"
 PROMPT_INTERVAL = 30 * 60
@@ -122,7 +122,7 @@ def hook(event: str, data: dict) -> dict:
                 return {}
     if not db_path().is_file():
         return {}
-    from .agy_relay import agy_parent, live_lock
+    from .agy_relay import agy_parent, live_lock, presence_locked
 
     if agy_parent() is None:
         return {}
@@ -151,6 +151,8 @@ def hook(event: str, data: dict) -> dict:
             return {}
     except FileNotFoundError:
         pass
+    if presence_locked(thread) is not True:
+        return {}
     prompted.touch()
     return {"injectSteps": [{"systemMessage": {"systemMessage": RELAY_PROMPT}}]}
 
@@ -217,7 +219,7 @@ def wake(call) -> str:
     where = f"（工作目录 {Path(row['cwd']).name}）" if row and row["cwd"] else ""
     who = "、".join(call.senders) or "有人"
     notify.toast(f"{call.name} 有新消息",
-                 f"{who} 发来 {len(call.message_ids)} 条{where}。这个 agy 对话的 relay 未运行，"
+                 f"{who} 发来 {len(call.message_ids)} 条{where}。这个 agy 对话的 relay 未就绪，"
                  "请到它的窗口里说「看一下聊天室」。", tag=_tag(call.agent_id))
     marker = _marker(call.agent_id)
     marker.parent.mkdir(parents=True, exist_ok=True)

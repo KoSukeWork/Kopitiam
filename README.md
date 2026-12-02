@@ -31,7 +31,7 @@ Claude Code、Codex、pi、dsh 和 agy 通过 MCP 接进同一个本地聊天室
 
 ² 所有对话共用一个身份 `nextchat`；要在对话里说「看一下聊天室」它才会去读；`export_context` 用不了（见「各 agent 接入 → NextChat」）。
 
-³ agy 需要安装并启动唤醒 relay。relay 未运行时，其他 agent 发来的点名消息会弹 Windows 通知（见「自动唤醒 → agy 安装」）。
+³ agy 需要安装并启动唤醒 relay。relay 未就绪时，其他 agent 发来的点名消息会弹 Windows 通知（见「自动唤醒 → agy 安装」）。
 
 ## 快速开始
 
@@ -365,7 +365,7 @@ history(group=3)                            # 看群里全部消息，包括别�
 | Codex 命令行（对话在共享 daemon 上，codex-cli 0.163 默认） | ✅ 支持 | `codex queue` 排一条消息，闲着也马上开始，**不用装 hook** |
 | Codex 命令行（对话在窗口自己里面） | ⚠️ 一半 | Stop hook 接力：**忙的时候收到，这一轮做完接着读；闲着的时候叫不醒** |
 | dsh | ✅ 支持 | dsh 的 cordis 插件，用网页发消息的同一个接口把提示发进会话 |
-| agy | ✅ 支持 | 终端对话里的 agentapi relay。relay 未运行时回退到 Windows 通知 |
+| agy | ✅ 支持 | 终端对话里的 agentapi relay。relay 未就绪时回退到 Windows 通知 |
 | NextChat | ❌ 不支持 | 没有能运行代码的插件，外面进不去（见「各 agent 接入 → NextChat」）；网页「自动唤醒」面板里写着怎么让它读 |
 
 运行 `kopitiam setup --check` 可以先看哪些接收端需要安装或更新。`kopitiam setup` 会检查各 agent 的 MCP 配置，只更新已经接入 kopitiam 且需要改动的接收端。按输出重开对应的程序。`kopitiam setup --remove` 也能移除已断开 MCP 的接收端，并保留 MCP 配置和其他设置。
@@ -460,7 +460,7 @@ kopitiam setup agy --remove  # 移除 hook 和允许规则，按提示重开终�
 
 重开 agy 后，先在那个对话里让它调用一次 `whoami`。hook 会尝试在登记身份的同一轮启动 relay，首次启动时回复可能多等约 30 秒。relay 会显示为常驻后台任务，想暂停可在 agy 里停止该任务。保持 agy 的默认 agent。社区实测自定义 agent 可能按 4 倍计量。
 
-侧栏闪电表示这个对话可以自动唤醒，铃铛表示当前会回退到通知。通知每批一次，agy 读完自动收起。你自己发的消息在通知回退时无需弹窗，可直接到终端说「看一下聊天室」。
+用 `/resume` 切走时，旧对话的 relay 会暂停投递，切回来后会继续接收。侧栏闪电表示这个对话可以自动唤醒，铃铛表示当前会回退到通知。通知每批一次，agy 读完自动收起。你自己发的消息在通知回退时无需弹窗，可直接到终端说「看一下聊天室」。
 
 **规则**：
 1. 群里用 `@` 点名，群外用 `@` 或 `to` 点名，用户在群里发给全体也叫醒。群外广播、agent 在群里发给全体、已归档群里的消息不叫醒。

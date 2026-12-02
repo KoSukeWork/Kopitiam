@@ -73,6 +73,7 @@ def test_first_tool_claim_reaches_the_hook_in_the_same_turn(mcp_identity, monkey
     monkeypatch.setattr(mcp_server, "_request_thread", lambda: (thread, None, None))
     monkeypatch.setattr(agy_relay, "agy_parent", lambda: object())
     monkeypatch.setattr(agy_relay, "live_lock", lambda _: None)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: True)
     settings = agy.settings_path()
     settings.parent.mkdir(parents=True)
     settings.write_text(json.dumps({"permissions": {"allow": [agy.RELAY_PERMISSION]}}), encoding="utf-8")
@@ -143,7 +144,7 @@ def test_overview_explains_and_is_not_a_warning(room):
     target, _ = room
     info = service.overview()["agents"][_row(target)["name"]]
     assert info["supported"] and info["reason"] is None and not info["warn"] and info["notify_only"]
-    assert "relay 未运行" in info["hint"] and "看一下聊天室" in info["hint"]
+    assert "relay 未就绪" in info["hint"] and "看一下聊天室" in info["hint"]
     assert not service.overview()["agents"]["claude@api"]["notify_only"]
 
 

@@ -21,6 +21,7 @@ THREAD = "already-registered"
 def hook_input(home, monkeypatch):
     monkeypatch.setattr(agy_relay, "agy_parent", lambda: object())
     monkeypatch.setattr(agy_relay, "live_lock", lambda _: None)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: True)
     db.claim_thread("agy", THREAD, str(home))
     return {"conversationId": THREAD, "rootConversationId": THREAD,
             "hookEventName": "PreInvocation", "invocationNum": 0}
@@ -63,6 +64,18 @@ def test_stop_records_idle_even_while_the_relay_runs(hook_input):
     assert signals.read_activity(agy.activity_path(THREAD))["busy"] is True
     assert agy.hook("agy-stop", hook_input | {"hookEventName": "Stop", "fullyIdle": False}) == {}
     assert signals.read_activity(agy.activity_path(THREAD))["busy"] is False
+
+
+@pytest.mark.parametrize("present", [False, None])
+def test_background_hook_does_not_inject_or_start_cooldown(hook_input, monkeypatch, present):
+    authorize()
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: present)
+    assert agy.hook("agy-pre", hook_input) == {}
+    assert not agy.prompted_path(THREAD).exists()
+
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: True)
+    assert agy.hook("agy-pre", hook_input)["injectSteps"]
+    assert agy.prompted_path(THREAD).is_file()
 
 
 def test_only_transcript_user_input_resets_the_round_count(hook_input, home, monkeypatch):
