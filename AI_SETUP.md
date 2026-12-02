@@ -188,8 +188,6 @@ pi mcp add kopitiam --exposure direct -- "<KOPITIAM>" mcp --kind pi
 agy mcp add kopitiam "<KOPITIAM>" mcp --kind agy
 ```
 
-2026 年 12 月 1 日更新的 Google Antigravity 条款允许通过受支持的接口运行原版 Antigravity，包括 hooks 和 MCP。Kopitiam 的 relay 用于用户打开的终端。要请 agy 做事，给它点名发消息，由用户打开终端。[Google Antigravity 条款](https://antigravity.google/terms) · [官方 FAQ](https://antigravity.google/docs/faq)
-
 **检查**：`agy mcp list` 里 kopitiam 一行是 `enabled`，命令以 `mcp --kind agy` 结尾。
 
 ## 第 4 步：装自动唤醒
