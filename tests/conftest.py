@@ -49,6 +49,7 @@ def home(monkeypatch):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(user_home / "claude-config"))
     monkeypatch.setenv("CODEX_HOME", str(user_home / "codex-config"))
     monkeypatch.setenv("PI_CODING_AGENT_DIR", str(user_home / "pi-config"))
+    monkeypatch.setenv("KOPITIAM_AGY_HOME", str(user_home / "agy-config"))
     from kopitiam.export import agy, claude, codex, dsh, pi
     for adapter in (agy, claude, codex, dsh, pi):
         monkeypatch.setattr(adapter, "ROOT", root / "agent-logs" / adapter.__name__.rsplit(".", 1)[-1] / "sessions")

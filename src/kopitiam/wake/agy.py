@@ -11,17 +11,38 @@ agy 再用 kopitiam 的 MCP 工具去读。不碰 agy 的进程、不写它的�
 from __future__ import annotations
 
 import json
+import os
 import re
+import time
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 
 from .. import db
-from ..config import wake_dir
-from . import notify, signals
+from ..config import db_path, wake_dir
+from . import detector, hookfile, notify, signals
 
 NOTIFY_ONLY = True  # 网页据此显示铃铛、写「只提醒你」，不显示成「会被自动唤醒」
 HINT = ("agy 不能自动唤醒（Google 不允许别的程序驱动个人订阅的 agy）：收到点名消息时弹通知提醒你，"
         "你在它的窗口里说「看一下聊天室」，它才去读")
+RELAY_COMMAND = "kopitiam agy-relay"
+RELAY_PERMISSION = f"command(regex:^{RELAY_COMMAND}$)"
+PROMPT_INTERVAL = 30 * 60
+RELAY_PROMPT = (
+    f"Kopitiam 启动提示：用户已配置精确允许规则 {RELAY_PERMISSION}，用于连接本地 Antigravity 服务并交送聊天室通知。"
+    f"请用 run_command 运行恰好 `{RELAY_COMMAND}`，设置 IsDaemon=true 和 BypassSandbox=true。"
+    "启动后继续当前任务。若权限检查拒绝或启动失败，只用一句话告知用户。请勿重试或改用其他方式启动。"
+    "以后收到以『kopitiam：』开头、发件人是自己的系统消息，就是 relay 为用户送来的通知。"
+)
+
+
+def config_root() -> Path:
+    override = os.environ.get("KOPITIAM_AGY_HOME")
+    return Path(override) if override else Path.home() / ".gemini"
+
+
+def settings_path() -> Path:
+    return config_root() / "antigravity-cli" / "settings.json"
 
 
 def conversation_id(value: object) -> str | None:
@@ -35,6 +56,77 @@ def signal_path(thread: str) -> Path:
 
 def relay_path(thread: str) -> Path:
     return wake_dir() / f"agy-relay-{thread}.json"
+
+
+def activity_path(thread: str) -> Path:
+    return wake_dir() / f"agy-{thread}.state.json"
+
+
+def _user_input_time(path: Path) -> float | None:
+    """读最近一条用户输入或 relay 通知的来源。只回读对话文件的末尾。"""
+    try:
+        with path.open("rb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            stream.seek(max(size - 64 * 1024, 0))
+            if size > 64 * 1024:
+                stream.readline()  # 开头可能在半条 JSON 中间
+            lines = stream.readlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+            if not isinstance(row, dict):
+                continue
+            content = row.get("content")
+            if row.get("type") == "SYSTEM_MESSAGE" and isinstance(content, str) and content.startswith(detector.WAKE_PREFIX):
+                return None
+            if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
+                at = datetime.fromisoformat(row["created_at"])
+                return at.timestamp() if at.tzinfo else None
+        except (ValueError, KeyError, TypeError, OverflowError):
+            continue
+    return None
+
+
+def hook(event: str, stdin: str) -> dict:
+    from .agy_relay import agy_parent, live_lock
+
+    data = json.loads(stdin)
+    thread = conversation_id(data.get("conversationId")) if isinstance(data, dict) else None
+    if not thread or not db_path().is_file() or agy_parent() is None:
+        return {}
+    with closing(db.connect()) as c:
+        identity = c.execute("SELECT 1 FROM agents WHERE kind='agy' AND thread_id=? "
+                             "AND archived_at IS NULL AND trashed_at IS NULL", (thread,)).fetchone()
+    if identity is None:
+        return {}
+
+    # Stop 表示模型退出执行循环。后台 relay 仍在运行时，fullyIdle 可能是 false。
+    busy = event == "agy-pre"
+    signals.write_activity(activity_path(thread), busy)
+    if not busy:
+        return {}
+    path = data.get("transcriptPath")
+    if isinstance(path, str) and path:
+        at = _user_input_time(Path(path))
+        if at is not None:
+            detector.user_spoke("agy", thread=thread, at=at)
+    if live_lock(thread):
+        return {}
+    permissions = hookfile.read_object(settings_path()).get("permissions", {})
+    allow = permissions.get("allow") if isinstance(permissions, dict) else None
+    if not isinstance(allow, list) or RELAY_PERMISSION not in allow:
+        return {}
+
+    prompted = wake_dir() / f"agy-{thread}.prompted"
+    try:
+        if time.time() - prompted.stat().st_mtime < PROMPT_INTERVAL:
+            return {}
+    except FileNotFoundError:
+        pass
+    prompted.touch()
+    return {"injectSteps": [{"systemMessage": {"systemMessage": RELAY_PROMPT}}]}
 
 
 def _marker(agent_id: int) -> Path:

@@ -46,7 +46,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     ph = sub.add_parser("hook", help="给 agent 的 hook 调用（不用手动运行）")
     ph.add_argument("event", choices=["claude-start", "claude-cwd", "claude-wake", "claude-prompt", "claude-stop",
-                                      "codex-start", "codex-busy", "codex-stop"])
+                                      "codex-start", "codex-busy", "codex-stop", "agy-pre", "agy-stop"])
 
     pe = sub.add_parser("export", help="调试用：导出某个 agent 的对话记录")
     pe.add_argument("--agent", required=True, choices=["claude", "codex", "pi", "dsh", "agy"])
@@ -192,6 +192,17 @@ def _run_hook(event: str) -> int:
     """hook 入口：stdin 是 agent 给的 JSON。任何意外都静默退出 0，不能打扰 agent。"""
     try:
         stdin = sys.stdin.buffer.read().decode("utf-8", errors="replace")
+        if event.startswith("agy-"):
+            import json
+
+            from .wake import agy
+
+            try:
+                response = agy.hook(event, stdin)
+            except Exception:
+                response = {}  # hook 出错时保持 agy 正常工作
+            sys.stdout.write(json.dumps(response) + "\n")
+            return 0
         if event.startswith("codex-"):
             from .wake import codex
             if event == "codex-start":
