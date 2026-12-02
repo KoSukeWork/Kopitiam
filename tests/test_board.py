@@ -125,7 +125,7 @@ def test_notify_only_agent_cannot_be_manually_woken(home):
     db.Chat().send(db.user_id(), "@agy hi")
     item, = board.snapshot()["agents"]
     assert item["status"] == "manual" and not item["can_wake"]
-    with pytest.raises(ValueError, match="agy 不能自动唤醒"):
+    with pytest.raises(ValueError, match="唤醒 relay 未运行"):
         board.request_wake("agy", db.user_id())
     assert aid not in detector.states()
 

@@ -21,7 +21,8 @@ def hook_input(home, monkeypatch):
     monkeypatch.setattr(agy_relay, "agy_parent", lambda: object())
     monkeypatch.setattr(agy_relay, "live_lock", lambda _: None)
     db.claim_thread("agy", THREAD, str(home))
-    return {"conversationId": THREAD, "hookEventName": "PreInvocation", "invocationNum": 0}
+    return {"conversationId": THREAD, "rootConversationId": THREAD,
+            "hookEventName": "PreInvocation", "invocationNum": 0}
 
 
 def authorize():
@@ -42,6 +43,7 @@ def test_pre_invocation_requires_registered_conversation_and_exact_permission(ho
 
 def test_pre_invocation_prompts_in_system_message_and_cools_down(hook_input):
     authorize()
+    assert agy.hook("agy-pre", json.dumps(hook_input | {"invocationNum": 1})) == {}
     event = json.dumps(hook_input)
     result = agy.hook("agy-pre", event)
     prompt = result["injectSteps"][0]["systemMessage"]["systemMessage"]
@@ -63,21 +65,31 @@ def test_stop_records_idle_even_while_the_relay_runs(hook_input):
 
 def test_only_transcript_user_input_resets_the_round_count(hook_input, home, monkeypatch):
     transcript = home / "transcript.jsonl"
-    event = json.dumps(hook_input | {"lastUserInput": "old input", "transcriptPath": str(transcript)})
+    event = hook_input | {"lastUserInput": "same input", "transcriptPath": str(transcript), "initialNumSteps": 9}
     now = datetime.now(timezone.utc)
-    user = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "old input", "created_at": now.isoformat()}
-    models = {"type": "PLANNER_RESPONSE", "source": "MODEL"}
-    wake = {"type": "SYSTEM_MESSAGE", "content": "kopitiam：你有 1 条新消息"}
+    user = {"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": "same input", "created_at": now.isoformat()}
+    models = {"type": "PLANNER_RESPONSE", "source": "MODEL", "step_index": 7}
+    wake = {"type": "SYSTEM_MESSAGE", "source": "SYSTEM", "step_index": 8,
+            "content": "[Message] sender=already-registered priority=MESSAGE_PRIORITY_HIGH content=kopitiam：你有 1 条新消息"}
     transcript.write_text("\n".join(map(json.dumps, [user, models, wake])), encoding="utf-8")
     spoke = []
     monkeypatch.setattr(detector, "user_spoke", lambda kind, **kw: spoke.append((kind, kw)))
-    assert agy.hook("agy-pre", event) == {}
+    assert agy.hook("agy-pre", json.dumps(event)) == {}
     assert spoke == []
 
     with transcript.open("a", encoding="utf-8") as stream:
-        stream.write("\n" + json.dumps(user | {"content": "new input"}) + "\n")
-    assert agy.hook("agy-pre", event) == {}
+        stream.write("\n" + json.dumps(user | {"step_index": 11}) + "\n")
+    assert agy.hook("agy-pre", json.dumps(event | {"initialNumSteps": 12})) == {}
     assert spoke == [("agy", {"thread": THREAD, "at": now.timestamp()})]
+
+
+def test_fallback_detects_changes_to_last_user_input(hook_input, monkeypatch):
+    spoke = []
+    monkeypatch.setattr(detector, "user_spoke", lambda *args, **kwargs: spoke.append(kwargs))
+    for text in ("initial", "initial", "changed"):
+        agy.hook("agy-pre", json.dumps(hook_input | {"lastUserInput": text}))
+    assert spoke == [{"thread": THREAD, "at": None}]
+    assert (agy.relay_path(THREAD).parent / f"agy-{THREAD}.input").read_text(encoding="utf-8") != "changed"
 
 
 def test_hook_cli_replies_with_empty_json_on_bad_input(monkeypatch, capsys):

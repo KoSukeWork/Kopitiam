@@ -1,4 +1,4 @@
-"""agy（Antigravity CLI）：终端里只接 MCP；有人点名发消息时只弹通知提醒用户，绝不驱动 agy。"""
+"""agy（Antigravity CLI）的会话身份、relay 分流和通知回退。"""
 from __future__ import annotations
 
 import os
@@ -10,7 +10,7 @@ import pytest
 from kopitiam import db, mcp_server
 from kopitiam.cli import build_parser
 from kopitiam.config import wake_dir
-from kopitiam.wake import agy, detector, service
+from kopitiam.wake import agy, agy_relay, detector, service
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_message_to_agy_only_pops_a_notification(room, toasts, monkeypatch):
     assert [(call.name, err) for call, err in results] == [(_row(target)["name"], None)]
     title, body = toasts[0]
     assert "有新消息" in title and "claude@api" in body and "shop-web" in body and "看一下聊天室" in body
-    assert touched == []  # 不写信号文件、不启动任何进程：绝不驱动 agy
+    assert touched == []  # 通知回退不写信号，也不启动发送进程
     assert "已弹通知提醒你" in service.overview()["agents"][_row(target)["name"]]["note"]
 
 
@@ -111,8 +111,42 @@ def test_overview_explains_and_is_not_a_warning(room):
     target, _ = room
     info = service.overview()["agents"][_row(target)["name"]]
     assert info["supported"] and info["reason"] is None and not info["warn"] and info["notify_only"]
-    assert "Google" in info["hint"] and "看一下聊天室" in info["hint"]
+    assert "relay 未运行" in info["hint"] and "看一下聊天室" in info["hint"]
     assert not service.overview()["agents"]["claude@api"]["notify_only"]
+
+
+def test_live_relay_wakes_only_its_own_conversation(room, home, toasts, monkeypatch):
+    target, other = room
+    first = _row(target)
+    second_id = db.claim_thread("agy", "conv-2", str(home / "second"), pid=os.getpid())
+    second = _row(second_id)
+    signal = agy.signal_path("conv-1")
+    signal.parent.mkdir(exist_ok=True)
+    signal.touch()
+    agy.signal_path("conv-2").touch()  # 只有文件，没有活 relay
+    monkeypatch.setattr(agy_relay, "live_lock", lambda thread: {"agy_pid": first["pid"]} if thread == "conv-1" else None)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda thread: True)
+    detector.scan(lambda agent: None)
+    db.Chat().send(other, "两个对话都有新消息", to=[first["name"], second["name"]])
+    results = service.run_once()
+    assert {(call.agent_id, err) for call, err in results} == {(target, None), (second_id, None)}
+    assert agy.signals.read(signal)["text"].startswith(detector.WAKE_PREFIX)
+    assert agy.signal_path("conv-2").read_text(encoding="utf-8") == ""
+    assert len(toasts) == 1 and second["name"] in toasts[0][0]
+    states = service.overview()["agents"]
+    assert not states[first["name"]]["notify_only"] and states[second["name"]]["notify_only"]
+    assert service.manual_reason(first) is None and service.manual_reason(second) == agy.HINT
+
+
+def test_running_relay_defers_until_stop(room, monkeypatch):
+    target, _ = room
+    agent = _row(target)
+    monkeypatch.setattr(agy, "relay_ready", lambda thread, pid: thread == agent["thread_id"])
+    path = agy.activity_path(agent["thread_id"])
+    agy.signals.write_activity(path, True)
+    assert "这一轮做完" in service.defer(agent)
+    agy.signals.write_activity(path, False)
+    assert service.defer(agent) is None
 
 
 def test_sidebar_badge_is_a_grey_bell_for_notify_only():

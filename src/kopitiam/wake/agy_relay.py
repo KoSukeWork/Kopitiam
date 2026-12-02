@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from time import sleep
 from typing import BinaryIO
@@ -65,6 +66,44 @@ def _try_lock(handle: BinaryIO) -> bool:
     return True
 
 
+def presence_locked(thread: str) -> bool:
+    """agy 打开的对话会锁住自己的 presence 文件。检查不创建任何文件。"""
+    path = agy.config_root() / "antigravity-cli" / "presence" / f"{thread}.lock"
+    try:
+        with path.open("rb") as handle:
+            return not _try_lock(handle)
+    except OSError:
+        return False
+
+
+@contextmanager
+def _registry_lock(folder: Path):
+    # 开启 relay 和清理旧文件共用。Windows 要先关掉会话锁的句柄才能删除它。
+    with (folder / "agy-relays.lock").open("a+b") as handle:
+        for _ in range(20):
+            handle.seek(0)
+            if _try_lock(handle):
+                yield
+                return
+            sleep(0.05)
+        raise RuntimeError("agy relay 注册锁正在使用")
+
+
+def cleanup(thread: str) -> None:
+    path = agy.relay_path(thread)
+    guard = path.with_suffix(".lock")
+    with _registry_lock(path.parent):
+        if live_lock(thread):
+            return
+        with guard.open("a+b") as handle:
+            if not _try_lock(handle):
+                return
+            path.unlink(missing_ok=True)
+            path.with_suffix(".tmp").unlink(missing_ok=True)
+            agy.signal_path(thread).unlink(missing_ok=True)
+        guard.unlink(missing_ok=True)
+
+
 def _send(exe: Path, thread: str, text: str) -> None:
     # agentapi 从父进程继承连接环境。输出可能含连接信息，只记录退出码。
     try:
@@ -88,9 +127,10 @@ def _listen(exe: Path, thread: str, parent: psutil.Process, lock_path: Path) -> 
     os.replace(tmp, lock_path)
     print("agy relay 已启动。", flush=True)
     try:
-        while parent.is_running() and _read_lock(lock_path) == lock:
+        while parent.is_running() and _read_lock(lock_path) == lock and presence_locked(thread):
             body = signals.read(signal)
-            if body and parent.is_running() and _read_lock(lock_path) == lock and signals.take(body["id"]):
+            if (body and isinstance(body["text"], str) and parent.is_running() and _read_lock(lock_path) == lock
+                    and presence_locked(thread) and signals.take(body["id"])):
                 _send(exe, thread, body["text"])
             sleep(POLL_INTERVAL)
     finally:
@@ -116,14 +156,22 @@ def run() -> int:
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         # 系统锁防止两个启动进程一起认领过期 JSON。进程退出时系统会释放它。
-        with lock_path.with_suffix(".lock").open("a+b") as handle:
-            handle.seek(0)
-            if not _try_lock(handle) or live_lock(thread):
-                print("agy relay 已在运行。", flush=True)
-                return 0
+        with ExitStack() as stack:
+            with _registry_lock(lock_path.parent):
+                handle = stack.enter_context(lock_path.with_suffix(".lock").open("a+b"))
+                handle.seek(0)
+                if not _try_lock(handle) or live_lock(thread):
+                    print("agy relay 已在运行。", flush=True)
+                    return 0
+            if not presence_locked(thread):
+                print("agy relay：当前对话没有打开。", file=sys.stderr)
+                return 1
             _listen(exe, thread, parent, lock_path)
     except KeyboardInterrupt:
         return 0
+    except RuntimeError as e:
+        print(f"agy relay：{e}", file=sys.stderr)
+        return 1
     except (OSError, psutil.Error):
         print("agy relay：无法使用本地唤醒文件。", file=sys.stderr)
         return 1

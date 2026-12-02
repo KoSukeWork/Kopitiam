@@ -1936,7 +1936,7 @@ function wakeBadge(name) {  // 侧栏名字后面的小闪电：这个 agent 收
   if (!w || w.reason || !w.enabled) return null;
   const b = icon(w.notify_only ? "bell" : "bolt", 13);
   b.classList.add("wk");
-  if (w.notify_only) {  // agy：不会被叫醒，只弹通知提醒你
+  if (w.notify_only) {  // 当前会话只有通知接收端
     b.classList.add("idle", "bell");
     b.title = "收到点名消息只弹通知提醒你，不会自动唤醒" + (w.hint ? "\\n" + w.hint : "") + (w.note ? "\\n最近：" + w.note : "");
   } else if (!wakeInfo.running || wakeInfo.paused) {

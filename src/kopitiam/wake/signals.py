@@ -30,7 +30,10 @@ def ready(kind: str, agent: dict) -> bool:
 
 
 def write(kind: str, call, **extra) -> None:
-    p = path(kind, call.pid)
+    write_to(path(kind, call.pid), call, **extra)
+
+
+def write_to(p: Path, call, **extra) -> None:
     if not p.exists():
         raise RuntimeError("信号文件不见了（agent 可能已经关掉）")
     body = {"id": call.wake_id, "text": call.text, "upto": max(call.message_ids),
@@ -151,6 +154,9 @@ def cleanup() -> None:
     """删掉已经关掉的 agent 留下的信号文件、一天以前的去重标记。尽力而为。"""
     try:
         import psutil
+        from . import agy
+
+        agy.cleanup()
         d = wake_dir()
         for f in d.glob("*-*.signal"):
             if f.name.startswith("agy-"):  # agy 按对话 ID 命名，末段数字也不是进程号

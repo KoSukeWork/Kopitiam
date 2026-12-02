@@ -40,11 +40,17 @@ def defer(agent: dict) -> str | None:
     return decision(agent) if decision else None
 
 
+def _notification_hint(mod, agent: dict) -> str | None:
+    probe = getattr(mod, "notification_hint", None)
+    return probe(agent) if probe else None
+
+
 def manual_reason(agent: dict, *, wake: dict | None = None, activity_state: dict | None = None) -> str | None:
     """手动请求也只交给确实能接收的适配器。"""
     mod = ADAPTERS.get(agent["kind"])
-    if getattr(mod, "NOTIFY_ONLY", False):
-        return mod.hint(agent)
+    notice = (wake["hint"] if wake["notify_only"] else None) if wake is not None else _notification_hint(mod, agent)
+    if notice:
+        return notice
     reason = wake["reason"] if wake is not None else check(agent)
     if reason:
         return reason
@@ -92,17 +98,18 @@ def overview() -> dict:
         if not db.is_online(r) or r["archived_at"] or r["trashed_at"]:
             continue  # 没开着的、归档了的、在回收站里的不会被叫醒，也不用显示
         s = st.get(r["id"], {})
-        note, reason = s.get("note", ""), check(dict(r))
+        agent = dict(r)
+        note, reason = s.get("note", ""), check(agent)
         mod = ADAPTERS.get(r["kind"])
         supported = mod is not None
         limited = "连续来回超过" in note
         hint = getattr(mod, "hint", None)
+        notice = _notification_hint(mod, agent)
         agents[r["name"]] = {
             "kind": r["kind"], "enabled": s.get("enabled", True), "supported": supported,
             "reason": reason, "note": note, "limited": limited, "woken_at": s.get("woken_at"),
-            "hint": hint(dict(r)) if hint and not reason else None,
-            # 只提醒用户、不叫醒 agent 的适配器（agy：Google 条款不允许别的程序驱动它）
-            "notify_only": bool(getattr(mod, "NOTIFY_ONLY", False)),
+            "hint": notice or (hint(agent) if hint and not reason else None),
+            "notify_only": notice is not None,
             # 要用户处理的情况：没装 hook、来回超过上限、叫醒失败（还没适配的 agent 不算）
             "warn": supported and bool(reason or limited or note.startswith("叫醒失败")),
         }

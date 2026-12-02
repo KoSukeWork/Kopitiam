@@ -36,6 +36,7 @@ def relay_env(home, monkeypatch):
     parent = SimpleNamespace(pid=321, running=True)
     parent.is_running = lambda: parent.running
     monkeypatch.setattr(agy_relay, "agy_parent", lambda: parent)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda thread: thread == THREAD)
     return parent
 
 
@@ -120,3 +121,44 @@ def test_signal_cleanup_does_not_treat_agy_conversation_as_pid(home, monkeypatch
     monkeypatch.setattr(psutil, "pid_exists", lambda pid: False)
     signals.cleanup()
     assert signal.exists() and not other.exists()
+
+
+def test_relay_stops_when_presence_releases(relay_env, home, monkeypatch):
+    active = True
+
+    def switched(_):
+        nonlocal active
+        agy.signal_path(THREAD).write_text('{"id":"pending","text":"do not deliver"}', encoding="utf-8")
+        active = False  # agy 进程还活着，已经换了对话
+
+    monkeypatch.setattr(agy_relay, "sleep", switched)
+    monkeypatch.setattr(agy_relay, "presence_locked", lambda _: active)
+    assert main(["agy-relay"]) == 0
+    assert not (home / "deliveries").exists() and not signals.taken("pending")
+    assert not agy.relay_path(THREAD).exists()
+
+
+def test_presence_reflects_a_held_system_lock(home):
+    path = agy.config_root() / "antigravity-cli" / "presence" / f"{THREAD}.lock"
+    assert not agy_relay.presence_locked(THREAD)
+    path.parent.mkdir(parents=True)
+    with path.open("a+b") as handle:
+        assert not agy_relay.presence_locked(THREAD)
+        assert agy_relay._try_lock(handle)
+        assert agy_relay.presence_locked(THREAD)
+    assert not agy_relay.presence_locked(THREAD)
+
+
+def test_cleanup_removes_stale_files_but_preserves_locked_ones(home):
+    path = agy.relay_path(THREAD)
+    guard = path.with_suffix(".lock")
+    signal = agy.signal_path(THREAD)
+    path.parent.mkdir()
+    path.write_text("{}", encoding="utf-8")
+    signal.touch()
+    with guard.open("a+b") as handle:
+        assert agy_relay._try_lock(handle)
+        signals.cleanup()
+        assert all(p.exists() for p in (path, guard, signal))
+    signals.cleanup()
+    assert not any(p.exists() for p in (path, guard, signal))
