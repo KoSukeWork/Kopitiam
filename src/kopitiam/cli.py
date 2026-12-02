@@ -36,7 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("agy-relay", help="在 agy 对话内接收自动唤醒（由 agy 启动）")
 
     ps = sub.add_parser("setup", help="给 agent 安装自动唤醒需要的配置")
-    ps.add_argument("agent", nargs="?", choices=["claude", "codex", "dsh", "pi"],
+    ps.add_argument("agent", nargs="?", choices=["claude", "codex", "dsh", "pi", "agy"],
                     help="可指定一个 agent，默认自动检查并安装所有已接入的 agent")
     ps.add_argument("--check", action="store_true", help="只检查各 agent 的接入和唤醒配置，不改文件")
     ps.add_argument("--print", dest="print_only", action="store_true", help="只打印要加的配置，不改文件")
@@ -75,8 +75,12 @@ def main(argv: list[str] | None = None) -> int:
         from .wake.agy_relay import run
         return run()
     if args.cmd == "setup":
-        if args.check and (args.agent or args.remove or args.print_only or args.profile):
-            parser.error("setup --check 请单独使用")
+        if args.check and (args.agent not in (None, "agy") or args.remove or args.print_only or args.profile):
+            parser.error("请用 setup --check 或 setup agy --check")
+        if args.agent == "agy" and args.print_only and args.remove:
+            parser.error("setup agy 的 --print 和 --remove 不能同时使用")
+        if args.agent == "agy" and args.profile:
+            parser.error("--profile 要和 setup dsh 一起用")
         if args.agent is None:
             if args.print_only:
                 parser.error("setup --print 要指定 agent，检查全部请用 setup --check")
@@ -112,6 +116,9 @@ SETUP_DONE = {
 
 
 def _run_setup(args) -> int:
+    if args.agent == "agy":
+        from .wake.setup import run
+        return run(agent="agy", check=args.check, remove=args.remove, print_only=args.print_only)
     if args.agent == "pi":
         return _run_setup_pi(args)
     if args.agent == "dsh":

@@ -8,9 +8,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import claude, codex, dsh, hookfile, pi
+from . import agy, agy_setup, claude, codex, dsh, hookfile, pi
 
-LABELS = {"claude": "Claude Code", "codex": "Codex", "pi": "pi", "dsh": "dsh"}
+LABELS = {"claude": "Claude Code", "codex": "Codex", "pi": "pi", "dsh": "dsh", "agy": "agy"}
 ERRORS = (OSError, ValueError, RuntimeError)
 
 
@@ -113,17 +113,30 @@ def _setup_dsh(*, check: bool, remove: bool) -> Result:
                   changed=any(r.changed for _, r in results), failed=any(r.failed for _, r in results))
 
 
-def run(*, check: bool = False, remove: bool = False) -> int:
+def _setup_agy(*, check: bool, remove: bool, print_only: bool) -> Result:
+    if not remove and not _has_mcp(hookfile.read_object(agy_setup.mcp_path())):
+        return _skipped("agy", agy.config_root())
+    present, files = agy_setup.changes(remove=remove)
+    if not remove and not check and files:
+        print("agy 安装会添加以下内容：" if not print_only else "agy 将添加以下内容：")
+        agy_setup.describe(files)
+    return _apply(present, not files, lambda: agy_setup.apply(files), check=check or print_only, remove=remove)
+
+
+def run(*, agent: str | None = None, check: bool = False, remove: bool = False, print_only: bool = False) -> int:
     changed = []
     failed = False
-    for agent, label in LABELS.items():
+    for kind in [agent] if agent else LABELS:
+        label = LABELS[kind]
         try:
-            if agent == "dsh":
+            if kind == "dsh":
                 result = _setup_dsh(check=check, remove=remove)
-            elif agent == "pi":
+            elif kind == "pi":
                 result = _setup_pi(check=check, remove=remove)
+            elif kind == "agy":
+                result = _setup_agy(check=check, remove=remove, print_only=print_only)
             else:
-                result = _setup_hooks(agent, check=check, remove=remove)
+                result = _setup_hooks(kind, check=check, remove=remove)
         except ERRORS as e:
             result = Result(f"错误：{e}", failed=True)
         print(f"{label}：{result.status}")
@@ -131,9 +144,10 @@ def run(*, check: bool = False, remove: bool = False) -> int:
             changed.append(label)
         failed |= result.failed
 
-    if not check:
+    if not check and not print_only:
         if not remove and LABELS["codex"] in changed:
             print("请先在 Codex 确认信任新 hook（命令行版用 /hooks 查看）。")
         print(f"重开 {'、'.join(changed)} 后生效。" if changed else "无需重开程序。")
-    print("agy 只弹通知，NextChat 无法自动唤醒，两者都不需要 setup。")
+    if agent is None:
+        print("NextChat 无法自动唤醒，无需 setup。")
     return int(failed)

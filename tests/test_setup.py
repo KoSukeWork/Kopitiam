@@ -78,9 +78,10 @@ def test_batch_updates_outdated_receivers_only_once(outdated, setup_environment,
     lines = capsys.readouterr().out.splitlines()
     assert [line.split("：", 1)[0] for line in lines[:4]] == LABELS
     assert all("已更新" in line for line in lines[:4])
-    assert "/hooks" in lines[4]
-    assert lines[5] == "重开 Claude Code、Codex、pi、dsh 后生效。"
-    assert "agy" in lines[-1] and "NextChat" in lines[-1]
+    assert lines[4] == "agy：没装这个 agent，跳过"
+    assert "/hooks" in lines[5]
+    assert lines[6] == "重开 Claude Code、Codex、pi、dsh 后生效。"
+    assert "NextChat" in lines[-1]
 
     claude_settings, codex_hooks, extension, patch = outdated
     assert hookfile.read_object(claude_settings)["hooks"]["Stop"] == [claude.hook_entries(EXE)["Stop"]]
