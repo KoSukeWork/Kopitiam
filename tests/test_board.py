@@ -230,6 +230,25 @@ def test_chain_limit_wins_over_busy_wait(recipient, home, claude_transcript):
     assert item["status"] == "limited" and item["needs_you"]
 
 
+def test_limit_warning_clears_once_the_blocked_messages_are_read(recipient, home):
+    """超过来回上限没叫醒的那批，它后来读了（比如用户直接在它窗口里说了话）：侧栏和唤醒面板不再一直挂着「超上限」。"""
+    sender = db.claim("pi", cwd=str(home), name="sender", pid=os.getpid())
+    detector.set_max_rounds(1)
+    chat = db.Chat()
+    chat.send(sender, "@recipient a", to=[])
+    (call, error), = service.run_once()
+    assert call.name == "recipient" and error is None
+    chat.read(recipient)
+    chat.send(recipient, "@sender b", to=[])
+    chat.send(sender, "@recipient c", to=[])  # 第 3 条连续互发，超过 1 个来回
+    assert service.run_once() == []
+    w = service.overview()["agents"]["recipient"]
+    assert w["limited"] and w["warn"] and "连续来回超过 1 次" in w["note"]
+    chat.read(recipient)
+    w = service.overview()["agents"]["recipient"]
+    assert not w["limited"] and not w["warn"] and w["note"] == ""
+
+
 @pytest.mark.parametrize("source", ["transcript_only", "quiet", "no_transcript"])
 def test_claude_busy_fallback_does_not_block_wake(recipient, home, claude_transcript, source):
     agent = {"pid": os.getpid(), "cwd": str(home)}

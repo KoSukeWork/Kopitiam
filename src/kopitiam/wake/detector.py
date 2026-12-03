@@ -288,8 +288,9 @@ def set_enabled(agent_id: int, value: bool) -> None:
 
 
 def states() -> dict[int, dict]:
-    """agent id → {enabled, note, woken_at}，给网页显示。"""
+    """agent id → {enabled, note, note_upto, woken_at}，给网页显示。"""
     with closing(db.connect()) as c:
-        return {r["agent_id"]: {"enabled": bool(r["enabled"]), "note": r["note"] or "", "woken_at": r["woken_at"]}
+        return {r["agent_id"]: {"enabled": bool(r["enabled"]), "note": r["note"] or "", "note_upto": r["note_upto"],
+                                "woken_at": r["woken_at"]}
                 for r in c.execute("SELECT * FROM wake_state")}
 

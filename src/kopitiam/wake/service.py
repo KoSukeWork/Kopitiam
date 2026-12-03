@@ -87,6 +87,14 @@ def run_once() -> list[tuple[WakeCall, str | None]]:
     return results
 
 
+def _current_note(state: dict, last_read: int) -> str:
+    """最近一次感知的备注。没叫醒（超过来回上限、叫醒失败）的那批消息它后来读了（比如用户直接在它窗口里说了话），
+    问题就不在了：不再显示，免得侧栏一直挂着「超上限」，看起来像计数没清（一览也是这样判断的，见 board._status）。"""
+    note, upto = state.get("note", ""), state.get("note_upto")
+    unresolved = "连续来回超过" in note or "来回上限是 0" in note or note.startswith("叫醒失败：")
+    return "" if unresolved and upto is not None and upto <= last_read else note
+
+
 def overview() -> dict:
     """网页用：在不在运行、总开关、来回上限，以及每个开着的 agent 能不能叫醒。"""
     running = is_running()
@@ -99,7 +107,7 @@ def overview() -> dict:
             continue  # 没开着的、归档了的、在回收站里的不会被叫醒，也不用显示
         s = st.get(r["id"], {})
         agent = dict(r)
-        note, reason = s.get("note", ""), check(agent)
+        note, reason = _current_note(s, r["last_read"]), check(agent)
         mod = ADAPTERS.get(r["kind"])
         supported = mod is not None
         limited = "连续来回超过" in note
