@@ -2492,7 +2492,16 @@ function reloadIfRestarted(boot) {
   return true;
 }
 
-async function poll() {
+// 同一时间只发一个 /api/state。服务器慢的时候（一次超过轮询间隔），一直往上叠请求只会越来越慢，
+// 还会占满浏览器对同一地址的 6 个连接，页面一直空白。定时轮询碰上还没回来的就跳过这一轮；
+// 发了消息、建了群这类要马上刷新的，等这次回来再补一次，返回的 Promise 等补的那次做完
+let pollRunning = null, pollQueued = null;
+function poll() {
+  if (!pollRunning) return pollRunning = pollOnce().finally(() => { pollRunning = null; });
+  return pollQueued ||= pollRunning.catch(() => {}).then(() => { pollQueued = null; return poll(); });
+}
+
+async function pollOnce() {
   let st;
   try { st = await api("/api/state?after=" + lastId); } catch (e) { setConn("down"); return; }
   if (st.error === "forbidden") { setConn("token"); return; }  // token 不对：web_token 删过，或者是改成固定 token 以前的老地址
@@ -2759,7 +2768,7 @@ __BOARD_JS__
 poll();
 pollBackup();
 setInterval(pollBackup, 1500);
-setInterval(poll, 1500);
+setInterval(() => { if (!pollRunning) poll(); }, 1500);
 </script>
 </body>
 </html>

@@ -660,12 +660,53 @@ def test_codex_daemon_found_above_the_mcp_process(monkeypatch):
         def parents(self):
             return self._parents
 
+        def create_time(self):
+            return 1.0
+
     daemon = r"C:\Users\u\.codex\packages\app-server-daemon\releases\0.163.0\bin\codex.exe"
     tree = {7: P(r"C:\uv\python.exe", [P(r"C:\bin\kopitiam.exe"), P(daemon)]),
             8: P(r"C:\uv\python.exe", [P(r"C:\Codex\bin\codex.exe")])}
+    monkeypatch.setattr(codex, "_lineages", {})
     monkeypatch.setattr(psutil, "Process", lambda pid: tree[pid])
     assert codex._daemon_exe(7) == daemon and codex.hosted_by_daemon(7)
     assert codex._daemon_exe(8) is None and not codex.hosted_by_daemon(8)
+
+
+def test_codex_process_lineage_is_remembered_per_process(monkeypatch):
+    """网页每 1.5 秒问一遍：同一个进程只往上找一次；pid 被别的进程重用（启动时间变了）才重新找。"""
+    import psutil
+
+    from kopitiam.wake import codex
+
+    walks = []
+
+    class P:
+        def __init__(self, exe, started=1.0, parents=()):
+            self._exe, self._started, self._parents = exe, started, list(parents)
+
+        def exe(self):
+            if self._exe is None:
+                raise psutil.AccessDenied(0)
+            return self._exe
+
+        def create_time(self):
+            return self._started
+
+        def parents(self):
+            walks.append(self._exe)
+            return self._parents
+
+    desktop = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1013.0_x64__abc\app\ChatGPT.exe"
+    tree = {9: P(r"C:\uv\python.exe", parents=[P(desktop), P(None), P(r"C:\Windows\explorer.exe")])}
+    monkeypatch.setattr(codex, "_lineages", {})
+    monkeypatch.setattr(psutil, "Process", lambda pid: tree[pid])
+    assert codex._lineage(9) == (r"C:\uv\python.exe", desktop, "", r"C:\Windows\explorer.exe")
+    assert codex.hosted_by_desktop(9) and not codex.hosted_by_daemon(9)
+    assert len(walks) == 1
+    tree[9] = P(r"C:\uv\python.exe", started=2.0, parents=[P(r"C:\Codex\bin\codex.exe")])  # 同一个 pid 换了进程
+    assert not codex.hosted_by_desktop(9)
+    assert len(walks) == 2
+    assert codex._lineage(None) == () and not codex.hosted_by_desktop(None)
 
 
 def test_thread_titles_follow_renames(home):

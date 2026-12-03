@@ -47,25 +47,50 @@ QUEUE_VERSION = 2
 QUEUE_COLUMNS = ["id", "thread_id", "payload_json", "queue_order", "created_at_ms", "updated_at_ms"]
 
 
+# pid → (启动时间, 它自己和各级上级的程序路径)。见 _lineage
+_lineages: dict[int, tuple[float, tuple[str, ...]]] = {}
+
+
+def _lineage(pid: int | None) -> tuple[str, ...]:
+    """pid 自己和各级上级进程的程序路径，近的在前；读不到的记成 ""，位置不变（[1] 总是直接上级）。
+
+    一个进程由谁启动、由谁托管，是它启动时定下的，活着的时候不会变，所以按 (pid, 启动时间) 记下来：
+    Windows 上 psutil 每往上找一级都要把整张进程表扫一遍（几十毫秒），网页每 1.5 秒要问一遍每个 Codex 身份，
+    不记下来一次请求就要一秒多。pid 被别的进程重用了，启动时间对不上，会重新找。
+    """
+    if not pid:
+        return ()
+    try:
+        import psutil
+        p = psutil.Process(pid)
+        started = p.create_time()
+    except Exception:
+        return ()
+    hit = _lineages.get(pid)
+    if hit and hit[0] == started:
+        return hit[1]
+    try:
+        chain = [p, *p.parents()]
+    except Exception:
+        return ()
+    exes = []
+    for q in chain:
+        try:
+            exes.append(q.exe())
+        except Exception:
+            exes.append("")
+    if len(_lineages) > 256:  # 退出了的进程不会再问到，攒多了清一次
+        _lineages.clear()
+    _lineages[pid] = (started, tuple(exes))
+    return _lineages[pid][1]
+
+
 def _daemon_exe(pid: int | None) -> str | None:
     """共享 daemon（装在 ~/.codex/packages/app-server-daemon/）的程序路径：pid 本身或者它的上级是 daemon 时才有。
 
     daemon 托管的对话，身份记的是那个对话自己的 kopitiam MCP 进程（见 mcp_server._me），所以要往上找。
     """
-    try:
-        import psutil
-        p = psutil.Process(pid) if pid else None
-        chain = [p, *p.parents()] if p else []
-    except Exception:
-        return None
-    for q in chain:
-        try:
-            exe = q.exe()
-        except Exception:
-            continue
-        if "app-server-daemon" in exe.replace("\\", "/"):
-            return exe
-    return None
+    return next((exe for exe in _lineage(pid) if "app-server-daemon" in exe.replace("\\", "/")), None)
 
 
 def hosted_by_daemon(pid: int | None) -> bool:
@@ -118,12 +143,8 @@ def _queue_exe(pid: int | None) -> str | None:
 
 def hosted_by_desktop(pid: int | None) -> bool:
     """MCP 进程挂在桌面版自己的 app-server 下面：它的上一级是桌面版（WindowsApps\\OpenAI.Codex_…\\ChatGPT.exe）。"""
-    try:
-        import psutil
-        parent = psutil.Process(pid).parent() if pid else None
-        return parent is not None and "openai.codex_" in parent.exe().lower()
-    except Exception:
-        return False
+    chain = _lineage(pid)
+    return len(chain) > 1 and "openai.codex_" in chain[1].lower()
 
 
 def codex_home() -> Path:

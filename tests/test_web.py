@@ -546,7 +546,7 @@ def test_token_survives_restart_and_boot_changes(home):
 
 
 def test_page_reloads_once_after_restart_unless_something_is_unsaved():
-    code = "let bootId" + web.INDEX_HTML.split("let bootId", 1)[1].split("async function poll()", 1)[0]
+    code = "let bootId" + web.INDEX_HTML.split("let bootId", 1)[1].split("let pollRunning", 1)[0]
     stubs = """
 let reloads = 0, pendingFiles = [], restartRequired = false;
 const chatDrafts = new Map();
@@ -579,3 +579,40 @@ console.log(JSON.stringify(out));
     assert r["first"] == [False, False, False]  # 第一次只记下编号；没变、没带编号都不刷
     assert not any(r[k] for k in ("typing", "files", "draft", "modal", "input"))  # 有没保存的东西就先等等
     assert r["restoreWaiting"] and r["clean"] and r["reloads"] == 2
+
+
+def test_state_polls_never_overlap():
+    """服务器慢的时候 /api/state 不能越叠越多：同一时间只有一个，途中要刷新的合成一次，等它回来再补。"""
+    code = "let pollRunning" + web.INDEX_HTML.split("let pollRunning", 1)[1].split("async function pollOnce()", 1)[0]
+    timer = web.INDEX_HTML.split("setInterval(() => { if (!pollRunning) poll(); }, 1500);", 1)
+    assert len(timer) == 2  # 定时轮询碰上还没回来的就跳过，不排队
+    stubs = """
+let runs = 0;
+const pending = [];
+function pollOnce() { runs++; return new Promise((resolve, reject) => pending.push({resolve, reject})); }
+const tick = () => new Promise(r => setTimeout(r, 0));
+"""
+    probe = """
+(async () => {
+  const out = {};
+  const a = poll(), b = poll(), c = poll();
+  let bDone = false; b.then(() => { bDone = true; });
+  out.busy = [runs, b === c];
+  pending[0].resolve(); await a; await tick();
+  out.afterFirst = [runs, bDone];
+  pending[1].resolve(); await b;
+  out.afterSecond = [runs, bDone, pollRunning === null && pollQueued === null];
+  const d = poll(), e = poll();
+  d.catch(() => {});
+  pending[2].reject(new Error("down")); await tick();
+  out.retriedAfterFailure = runs;
+  pending[3].resolve(); await e;
+  out.idle = pollRunning === null && pollQueued === null;
+  console.log(JSON.stringify(out));
+})();
+"""
+    r = _run_js(stubs + code + probe)
+    assert r["busy"] == [1, True]  # 途中叫了两次：不另发，合成同一个补的请求
+    assert r["afterFirst"] == [2, False]  # 第一个回来才发补的那个；等着补的人还不能算刷新完
+    assert r["afterSecond"] == [2, True, True]
+    assert r["retriedAfterFailure"] == 4 and r["idle"]  # 上一次失败了，补的那次照样发
