@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Callable
 
-from .. import db
+from .. import bridge, db
 from ..config import WAKE_CHAIN_IDLE, WAKE_MAX_ROUNDS, WAKE_RETRY
 
 
@@ -69,19 +69,22 @@ WAKE_PREFIX = "kopitiam：你有 "
 WAITING_NOTE_PREFIX = "等它忙完："
 
 
-def wake_text(senders: list[str], count: int, rooms: dict[int | None, dict] | None = None) -> str:
+def wake_text(senders: list[str], count: int, rooms: dict[int | None, dict] | None = None,
+              prefix: str | None = None) -> str:
+    """prefix：工具名前缀（桥接模式是 kopitiam_，提示里写成 kopitiam_read）；不给就是「kopitiam 的 read」。"""
     who = "、".join(senders)
+    read, send = (f"{prefix}read", f"{prefix}send") if prefix else ("kopitiam 的 read", "send")
     if rooms and any(g is not None for g in rooms):
         parts = []
         for g, room in rooms.items():
             label = f"群聊 {g}「{room['title']}」" if g is not None else "单聊"
             number = f" {room['count']} 条" if len(rooms) > 1 else ""
             parts.append(f"{label}{number}，来自 {'、'.join(room['senders'])}")
-        replies = "、".join(f"send(group={g})" for g in rooms if g is not None)
-        return (f"{WAKE_PREFIX}{count} 条新消息（{'；'.join(parts)}）。请调用 kopitiam 的 read 查看，按内容处理；"
-                f"回复群聊用 {replies}，要谁动手就 @ 谁。" + ("单聊照常用 send 发给对方。" if None in rooms else ""))
-    return (f"{WAKE_PREFIX}{count} 条新消息（来自 {who}）。请调用 kopitiam 的 read 查看，"
-            "按内容处理；需要回复就用 send 发给对方。")
+        replies = "、".join(f"{send}(group={g})" for g in rooms if g is not None)
+        return (f"{WAKE_PREFIX}{count} 条新消息（{'；'.join(parts)}）。请调用 {read} 查看，按内容处理；"
+                f"回复群聊用 {replies}，要谁动手就 @ 谁。" + (f"单聊照常用 {send} 发给对方。" if None in rooms else ""))
+    return (f"{WAKE_PREFIX}{count} 条新消息（来自 {who}）。请调用 {read} 查看，"
+            f"按内容处理；需要回复就用 {send} 发给对方。")
 
 
 def user_spoke(kind: str, *, pid: int | None = None, thread: str | None = None, at: float | None = None) -> None:
@@ -252,7 +255,8 @@ def scan(check: Callable[[dict], str | None],
                     sender = names.get(r["sender_id"], "?")
                     if sender not in room["senders"]:
                         room["senders"].append(sender)
-                call.text = wake_text(senders, len(ok), rooms)
+                call.text = wake_text(senders, len(ok), rooms,
+                                      prefix=bridge.TOOL_PREFIX if a["kind"] == bridge.KIND else None)
                 c.execute("UPDATE wake_state SET woken_upto=?, woken_pid=?, woken_at=?, note=NULL, note_upto=NULL"
                           " WHERE agent_id=?", (max(call.message_ids), a["pid"], time.time(), a["id"]))
                 calls.append(call)

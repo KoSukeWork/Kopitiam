@@ -22,6 +22,7 @@ from pathlib import Path
 
 import psutil
 
+from . import bridge
 from .config import (
     FILE_MAX,
     FILES_MAX,
@@ -124,11 +125,13 @@ CREATE TABLE IF NOT EXISTS group_seen(group_id INTEGER PRIMARY KEY REFERENCES gr
 #   配置里给了固定名字（--name）时所有对话共用一个身份，这里记的是最近一次调用 kopitiam 的对话。
 # agents.title：对话标题（dsh 的插件每次调用都带上，见 wake/dsh_wake.mjs）。Codex 的不存，显示时从
 #   ~/.codex/session_index.jsonl 现查（见 _titles）。
-# agents.host：托管这个身份的是哪一类进程（目前只有 Codex 的对话身份记）：
+# agents.host：托管这个身份的是哪一类进程（Codex 的对话身份、dsh、桥接身份记）：
 #   "codex-desktop" = 桌面版。桌面版开着，没加载的对话也叫得醒，所以它重开以后要把这些对话的身份重新接上（adopt）。
 #   "dsh" = dsh。dsh 开着就能叫醒它的任何会话，重开以后和桌面版一样接上。
 #   "codex-daemon" = 命令行用的共享 daemon。关了窗口它还会把对话留很久，所以 pid 记的是用户开着的命令行窗口
 #   （找不到窗口时记那个对话自己的 MCP 进程）。
+#   "bridge" = 桥接模式（kopitiam mcp --kind claude-bridge，见 bridge.py）按会话实例认领的身份：thread_id 存 iid，
+#   pid 为空，在不在线只看桥接目录里的心跳文件（bridge.online），和进程无关。
 # agents.archived_at：用户在网页上手动归档的时间（空 = 没归档）。归档的身份收进「已归档 / 隐藏」子页面，
 #   不在 who 里列出、不叫醒、桌面版重开时不接上；消息照常保存。它自己再用 kopitiam（认领身份、调用工具）就自动恢复。
 # agents.trashed_at：移进回收站的时间（空 = 不在回收站）。和归档一样不显示、不叫醒；过了 TRASH_KEEP 连同它的消息
@@ -249,8 +252,20 @@ def set_display_name(name: str) -> str:
     return f"已设置：别人会看到你叫 {name}"
 
 
+def _field(row, key: str):
+    try:
+        return row[key]
+    except (IndexError, KeyError):
+        return None
+
+
 def is_online(row) -> bool:
-    """pid 在、进程活着、且 ctime 对得上才算在线；任何 psutil 错误都当离线。"""
+    """pid 在、进程活着、且 ctime 对得上才算在线；任何 psutil 错误都当离线。
+
+    桥接身份（host = "bridge"）不看进程，看桥接目录里它的会话的心跳（bridge.online）。
+    """
+    if _field(row, "host") == bridge.HOST:
+        return bridge.online(_field(row, "thread_id"))
     pid = row["pid"]
     if pid is None:
         return False
@@ -333,7 +348,7 @@ def host_pid() -> int:
 
 def _same_host(row, pid: int) -> bool:
     """这一行正被同一个 agent 进程占着（它又开了一个 MCP 进程）：共用这个身份，不另起 -2。"""
-    return row["pid"] == pid and is_online(row)
+    return pid is not None and row["pid"] == pid and is_online(row)
 
 
 def _same_dir(a, b) -> bool:
@@ -535,6 +550,48 @@ def claim_thread(kind: str, thread_id: str, cwd: str, *, pid: int | None = None,
                     c.execute("COMMIT")
                     return agent_id
                 i += 1
+        except BaseException:
+            c.execute("ROLLBACK")
+            raise
+
+
+def claim_bridge(iid: str, launch_cwd: str, cwd: str, project: str) -> int:
+    """桥接模式按会话实例 iid 认领身份，返回 agent id（规则和原生 Claude Code 按文件夹认领一样，只是把
+    「agent 进程」换成了 iid；见 bridge.py）。
+
+    1. 这个 iid 已经绑定了某个身份：直接用（/clear 以后会话 ID 变了也一样）。
+    2. 没绑定：在同一个文件夹（launch_cwd）的桥接身份里，取离线的、最早建的那个，把 iid 写进去——
+       原来绑着别的 iid 也可以接走，这样重开 Claude Code 以后会认领回 claude@X。没有就新建 claude@<project>，
+       被占用了依次加 -2、-3。
+    在不在线看心跳（is_online），所以别的会话正用着的不会被接走。绑定存在库里，MCP 进程重启以后还在。
+    """
+    init_db()
+    with _conn() as c:
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            row = c.execute("SELECT * FROM agents WHERE kind=? AND host=? AND thread_id=? ORDER BY id",
+                            (bridge.KIND, bridge.HOST, iid)).fetchone()
+            if row is not None:
+                c.execute("COMMIT")
+                return int(row["id"])
+            for cand in c.execute("SELECT * FROM agents WHERE kind=? AND host=? ORDER BY id",
+                                  (bridge.KIND, bridge.HOST)).fetchall():
+                if norm(cand["launch_cwd"]) == norm(launch_cwd) and not is_online(cand):
+                    c.execute("UPDATE agents SET thread_id=?, cwd=?, last_seen=?, archived_at=NULL, trashed_at=NULL"
+                              " WHERE id=?", (iid, cwd, now_iso(), cand["id"]))
+                    # 上次叫醒交给的是原来的会话：当成接收端换了，没读的那一批交给新会话（见 detector 的 redo）
+                    c.execute("UPDATE wake_state SET woken_pid=-1 WHERE agent_id=?", (cand["id"],))
+                    _drop_spare_names(c, cand["name"], cand["id"])
+                    c.execute("COMMIT")
+                    return int(cand["id"])
+            base = f"claude@{project or 'root'}"
+            nm, i = base, 2
+            while _name_taken(c, nm):
+                nm, i = f"{base}-{i}", i + 1
+            agent_id = _insert_agent(c, name=nm, kind=bridge.KIND, cwd=cwd, launch_cwd=launch_cwd, pid=None,
+                                     pid_ctime=None, thread_id=iid, host=bridge.HOST)
+            c.execute("COMMIT")
+            return agent_id
         except BaseException:
             c.execute("ROLLBACK")
             raise
@@ -1005,7 +1062,18 @@ def _check_group(c, group: int, me: int, *, history=False):
 
 
 class Chat:
-    """全部业务逻辑；方法的第一个业务参数是 me（agent id）。"""
+    """全部业务逻辑；方法的第一个业务参数是 me（agent id）。
+
+    tool_prefix：输出里提到工具时加的前缀（桥接模式的工具名是 kopitiam_read 这样的）。
+    share：把输出里的附件路径换成别处的副本（桥接模式：桥接目录 files/ 里的，见 bridge.share_file）。
+    """
+
+    def __init__(self, tool_prefix: str = "", share=None):
+        self.tool_prefix = tool_prefix
+        self.share = share
+
+    def _t(self, name: str) -> str:
+        return self.tool_prefix + name
 
     # ---- 内部工具 ----
 
@@ -1326,8 +1394,8 @@ class Chat:
                         if member["about"]:
                             lines.append(f"说明：{member['about']}")
                         lines += ["成员：" + "、".join(["你", *names, "user（用户）"]),
-                                  f"群里只推 @ 你的和发给全体的消息；要看全部，用 history(group={gid})。"
-                                  f"回复用 send(group={gid})，用 @名字 点名。"]
+                                  f"群里只推 @ 你的和发给全体的消息；要看全部，用 {self._t('history')}(group={gid})。"
+                                  f"回复用 {self._t('send')}(group={gid})，用 @名字 点名。"]
                         intros.append("\n".join(lines))
                         c.execute("UPDATE group_members SET intro_at=? WHERE group_id=? AND agent_id=?", (now_iso(), gid, me))
                 c.execute("COMMIT")
@@ -1339,7 +1407,7 @@ class Chat:
         remaining = len(visible) - len(take)
         text = "\n\n".join([*intros, self._format(take)])
         if remaining:
-            text += f"\n（还有 {remaining} 条未读，再调用 read）"
+            text += f"\n（还有 {remaining} 条未读，再调用 {self._t('read')}）"
         return text
 
     # ---- 6.5 history ----
@@ -1447,7 +1515,7 @@ class Chat:
             else:
                 state = "在线" if is_online(r) else f"离线（{_ago(r['last_seen'])}）"
             lines.append(f"- {r['name']}  {state}；{'，'.join(notes)}")
-        lines.append('用 switch_identity(name="…") 换过去。')
+        lines.append(f'用 {self._t("switch_identity")}(name="…") 换过去。')
         return "\n".join(lines)
 
     def switch(self, me: int, name: str) -> tuple[int, str]:
@@ -1487,7 +1555,8 @@ class Chat:
                 c.execute("ROLLBACK")
                 raise
         old = me_row["name"]
-        tail = f"原来的 {old} 没有消息，已删掉" if dropped else f"原来的 {old} 还在，想换回去再用 switch_identity"
+        tail = (f"原来的 {old} 没有消息，已删掉" if dropped
+                else f"原来的 {old} 还在，想换回去再用 {self._t('switch_identity')}")
         return int(t["id"]), f"已换成 {name}（{tail}）。"
 
     # ---- 6.7 set_cwd ----
@@ -1512,7 +1581,8 @@ class Chat:
     # ---- 6.8 export_context（渲染在 export 包里，这里只做包装） ----
 
     def export_context(self, me: int, mode: str = "clean",
-                       session_file: str | None = None) -> str:
+                       session_file: str | None = None, *, out_dir: Path | None = None) -> str:
+        """out_dir：导出文件放哪里（默认 FILES_DIR；桥接模式放桥接目录 exports/）。"""
         from .export import ExportError, export_context as run_export
 
         with _conn() as c:
@@ -1542,14 +1612,14 @@ class Chat:
             if found:
                 session_file, cwd = str(found), found_in.header_cwd(found) or cwd
         try:
-            out, stats = run_export(kind, cwd, name, mode=mode, session_file=session_file)
+            out, stats = run_export(kind, cwd, name, mode=mode, session_file=session_file, out_dir=out_dir)
         except ExportError as e:
             return f"错误：{e}"
         return (
             f"已导出 → {out}\n"
             f"（{kind} 记录：{stats['source']}，{stats['turns']} 轮，{_fmt_size(stats['bytes'])}，模式 {mode}）\n"
             "请先打开开头确认是不是当前对话；如果不是，用 session_file 参数指定。\n"
-            f"用 send(files=[{out}]) 发给对方。"
+            f"用 {self._t('send')}(files=[{out}]) 发给对方。"
         )
 
     # ---- 网页用的读取接口（不改变任何人的 last_read） ----
@@ -1904,6 +1974,7 @@ class Chat:
                 to_disp = "全体" if m["to_all"] else "、".join("@" + names.get(i, "?") for i in targets)
             lines = [f"#{m['id']} {_fmt_time(m['created_at'])} {label}{sender} → {to_disp}", m["text"]]
             for a in atts.get(m["id"], []):
-                lines.append(f"  📎 {a['path']} ({_fmt_size(a['size'])})")
+                path = self.share(a["path"]) if self.share else a["path"]
+                lines.append(f"  📎 {path} ({_fmt_size(a['size'])})")
             blocks.append("\n".join(lines))
         return "\n\n".join(blocks)

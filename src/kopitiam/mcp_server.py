@@ -1,17 +1,26 @@
 """MCP stdio server：9 个工具，全部是 Chat 的一层薄包装。
 
+桥接模式（--kind claude-bridge，见 bridge.py）用另一个 server（bridge_mcp）：同样 9 个工具，名字加 kopitiam_ 前缀，
+每个多一个 caller 参数，按它认领身份。
+
 硬性规则：stdio 模式下绝不向 stdout 打印任何东西（会破坏 MCP 协议）；
 FastMCP 自己的日志走 stderr。工具返回纯文本，业务失败返回以「错误：」开头的文本，不抛异常。
 """
 from __future__ import annotations
 
 import atexit
+import json
 import os
+import re
+import sys
 from contextlib import closing
+from pathlib import PureWindowsPath
+from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
-from . import db
+from . import bridge, db
 from .db import Chat
 from .wake.agy_markers import mark_claimed
 
@@ -223,10 +232,210 @@ def _release() -> None:
         db.release(agent_id, _HOST)
 
 
+# ---- 桥接模式：kopitiam mcp --kind claude-bridge（见 bridge.py） ----
+# 一个 MCP 进程服务那边所有的 Claude Code 会话：那边的 hook 在每次调用的参数里写入 caller，说明是哪个会话，
+# 按其中的 iid 认领身份（db.claim_bridge，绑定存在库里，进程重启以后还在）。没带 caller 的调用共用一个兜底身份
+# （--name，默认 claude-app），在线按进程判断，叫不醒。
+# 注意：这里输出的所有文字（工具说明、参数说明、结果、错误）都不能出现那边规定的禁用词（见 bridge.py 开头）。
+
+_BY_IID: dict[str, int] = {}  # iid → agent id。只是缓存：每次调用都核对库里的绑定还在不在
+
+Caller = Annotated[dict | None, Field(description=bridge.CALLER_HELP)]
+TextFile = Annotated[str | None, Field(description="正文太长时由系统自动改成文件，调用时省略。")]
+SessionFile = Annotated[str | None, Field(description="当前对话的记录文件，由系统自动填写，调用时省略。")]
+
+bridge_mcp = FastMCP("kopitiam", instructions=bridge.INSTRUCTIONS)
+
+
+class _Refuse(Exception):
+    """caller 不对：str(e) 就是给 agent 的错误文字。"""
+
+
+def _project(caller: dict) -> tuple[str, str, str]:
+    """caller → (认领用的文件夹键, 显示的工作目录, 新身份名字里的项目名)。
+
+    project_dir 是会话项目文件夹的本机路径；不在共享文件夹里时为空，只有 project_name（目录名），
+    这时用 bridge:<目录名> 当文件夹键，保证同名项目的会话认领到同一组身份。
+    """
+    pdir = caller.get("project_dir")
+    pdir = pdir.strip() if isinstance(pdir, str) else ""
+    pname = caller.get("project_name")
+    pname = pname.strip() if isinstance(pname, str) else ""
+    if not pname and pdir:
+        pname = PureWindowsPath(pdir).name
+    pname = re.sub(r"[^\w.@\-]", "_", pname)[:24] or "root"
+    if pdir:
+        return pdir, pdir, pname
+    return f"bridge:{pname}", pname, pname
+
+
+def _bridge_me(caller) -> int:
+    global _ME
+    if caller is None:
+        # 兜底身份：客户端没装 hook，或者那边的桥接不可用。在线按进程（插件宿主活着就算）
+        if _ME is None or _row(_ME) is None:
+            _ME = db.claim(kind=bridge.KIND, cwd=os.getcwd(), name=_NAME or bridge.FALLBACK_NAME, pid=_HOST)
+        return _ME
+    if not isinstance(caller, dict):
+        raise _Refuse("错误：caller 应该是一个对象（它由系统自动填写，调用时省略即可）")
+    v = caller.get("v")
+    if isinstance(v, bool) or v != bridge.PROTOCOL:
+        shown = v if isinstance(v, int) and not isinstance(v, bool) else json.dumps(v, ensure_ascii=False)
+        raise _Refuse(f"错误：caller 协议版本 {shown} 不受支持")
+    iid = caller.get("iid")
+    if not bridge.valid_iid(iid):
+        raise _Refuse("错误：caller 里的 iid 不合法")
+    row = _row(_BY_IID[iid]) if iid in _BY_IID else None
+    # 第一次见到；身份被永久删除了；别的会话用 switch_identity 把它换走了：按规则重新认领
+    if row is None or row["thread_id"] != iid or row["host"] != bridge.HOST:
+        key, cwd, project = _project(caller)
+        _BY_IID[iid] = db.claim_bridge(iid, key, cwd, project)
+    return _BY_IID[iid]
+
+
+def _bcall(caller, fn, *args, **kwargs) -> str:
+    try:
+        return fn(_bridge_me(caller), *args, **kwargs)
+    except _Refuse as e:
+        return str(e)
+    except Exception as e:
+        return f"错误：{e}"
+
+
+def _bchat() -> Chat:
+    """输出里的工具名带前缀，附件路径换成桥接目录 files/ 里的副本（那边只看得到桥接目录）。"""
+    return Chat(tool_prefix=bridge.TOOL_PREFIX, share=bridge.share_file)
+
+
+def _wake_line(me: int) -> str:
+    """whoami 最后一行：能不能被自动唤醒（那边装好以后用它自检）。"""
+    row = _row(me)
+    if row is None or row["host"] != bridge.HOST:
+        return f"唤醒：不可用（{bridge.FALLBACK_REASON}）"
+    status = bridge.wake_status(row["thread_id"])
+    if status != "可用":
+        return f"唤醒：{status}"
+    from .wake import detector, service
+    with closing(db.connect()) as c:
+        state = c.execute("SELECT enabled FROM wake_state WHERE agent_id=?", (me,)).fetchone()
+    if not service.is_running():
+        extra = "自动唤醒现在没在运行，开着 kopitiam web 或 kopitiam wake 时才会叫醒"
+    elif detector.paused():
+        extra = "用户在网页上暂停了自动唤醒"
+    elif state is not None and not state["enabled"]:
+        extra = "用户在网页上关掉了你的自动唤醒"
+    else:
+        return "唤醒：可用"
+    return f"唤醒：可用（不过{extra}）"
+
+
+@bridge_mcp.tool(name="kopitiam_whoami",
+                 description="看看自己是谁（名字、类型、工作目录）、有多少条未读，以及能不能被自动唤醒。")
+def kopitiam_whoami(caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().whoami(me) + "\n" + _wake_line(me))
+
+
+@bridge_mcp.tool(name="kopitiam_who", description="列出聊天室里的所有 agent（在线的排前面），用来决定发给谁。")
+def kopitiam_who(caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().who())
+
+
+@bridge_mcp.tool(name="kopitiam_send", description=(
+    "发消息。群聊用 group 参数，在正文用 @名字 点名，不要用 to；不 @ 就是发给全体成员。\n"
+    "不传 group / to 时，优先回复最近读到的群，其次自己唯一的进行中群，否则按群外规则发送。\n"
+    "群外收件人是 to 名单和正文点名的并集；写 to=[\"all\"] 或没有收件人时是广播，不会叫醒任何人。\n"
+    "files 是附件路径列表（长内容请写成文件再发）。"))
+def kopitiam_send(text: str, to: list[str] | None = None, files: list[str] | None = None, group: int | None = None,
+                  text_file: TextFile = None, caller: Caller = None) -> str:
+    return _bcall(caller, _b_send, text, to, files, group, text_file)
+
+
+def _b_send(me: int, text: str, to, files, group, text_file: str | None) -> str:
+    if text_file:
+        if text:
+            return "错误：text 和 text_file 只能用一个"
+        try:
+            text = bridge.read_text_file(text_file)
+        except ValueError as e:
+            return f"错误：{e}"
+    return _bchat().send(me, text, to, files, group)
+
+
+@bridge_mcp.tool(name="kopitiam_read", description="读新消息（看过就标记已读）。用户叫你看聊天室时调用这个。")
+def kopitiam_read(limit: int = 30, caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().read(me, limit))
+
+
+@bridge_mcp.tool(name="kopitiam_history", description=(
+    "翻最近的历史消息（包括自己发的），不影响未读标记。group 看自己所在或曾经加入的群的全部消息；\n"
+    "群外 with_agent 只看和某个 agent 的往来。"))
+def kopitiam_history(n: int = 20, with_agent: str | None = None, group: int | None = None,
+                     caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().history(me, n, with_agent, group))
+
+
+@bridge_mcp.tool(name="kopitiam_rename", description="给自己改一个更好记的名字，改过的名字下次启动还在。")
+def kopitiam_rename(new_name: str, caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().rename(me, new_name))
+
+
+@bridge_mcp.tool(name="kopitiam_switch_identity", description=(
+    "换成同一个文件夹里另一个同类的身份（比如多开留下的 claude@X-2 换回 claude@X），之后用它的名字、未读和历史。\n"
+    "不带 name：列出可以换的身份。正被别的会话用着的不能换。这个会话以后一直用换过去的身份；"
+    "重开 Claude Code 以后还是按文件夹认领（最早的那个空闲身份）。"))
+def kopitiam_switch_identity(name: str | None = None, caller: Caller = None) -> str:
+    return _bcall(caller, _b_switch, name)
+
+
+def _b_switch(me: int, name: str | None) -> str:
+    global _ME
+    chat = _bchat()
+    if not name:
+        return chat.switch_options(me)
+    mine = _row(me)
+    with closing(db.connect()) as c:
+        target = c.execute("SELECT * FROM agents WHERE name=?", (name,)).fetchone()
+    if (target is not None and target["id"] != me and target["kind"] == mine["kind"]
+            and (target["host"] == bridge.HOST) != (mine["host"] == bridge.HOST)):
+        return f"错误：{name} 和你的接入方式不同（一个按会话认领，一个是共用身份），不能换"
+    new, text = chat.switch(me, name)
+    if new != me:
+        # 缓存里的自己换成新身份；被换走身份的别的会话，下次调用时发现绑定变了会重新认领
+        if _ME == me:
+            _ME = new
+        for iid, agent_id in list(_BY_IID.items()):
+            if agent_id == me:
+                _BY_IID[iid] = new
+        text += "\n" + chat.whoami(new) + "\n" + _wake_line(new)
+    return text
+
+
+@bridge_mcp.tool(name="kopitiam_set_cwd", description="修正自己的工作目录。必须是已存在的文件夹。")
+def kopitiam_set_cwd(path: str, caller: Caller = None) -> str:
+    return _bcall(caller, lambda me: _bchat().set_cwd(me, path))
+
+
+@bridge_mcp.tool(name="kopitiam_export_context", description=(
+    "把自己当前的对话记录导出成 Markdown 文件（交接任务用）。clean 只保留正文和简短的调用记录。\n"
+    "导出以后先打开文件确认内容，再用 kopitiam_send(files=[…]) 发出去。"))
+def kopitiam_export_context(mode: str = "clean", session_file: SessionFile = None, caller: Caller = None) -> str:
+    return _bcall(caller, _b_export, mode, session_file)
+
+
+def _b_export(me: int, mode: str, session_file: str | None) -> str:
+    row = _row(me)
+    if row["host"] != bridge.HOST or not session_file:
+        why = "没有拿到这次对话的记录文件" if row["host"] == bridge.HOST else "这个客户端没有带上会话信息"
+        return (f"错误：{why}，导不出对话记录。请把目标、进度、下一步写成一份 handoff.md，"
+                "再用 kopitiam_send(files=[…]) 发出去。")
+    return _bchat().export_context(me, mode, session_file, out_dir=bridge.exports_dir())
+
+
 def start(kind: str, name: str | None = None) -> int | None:
     """认领身份并注册退出清理；返回 agent id（不进入事件循环，测试用）。
 
     一个对话一个身份时（见 _per_thread）这里还不认领，返回 None；Codex 桌面版、dsh 先把以前的对话身份接上（db.adopt）。
+    桥接模式（claude-bridge）也不认领：每次调用按 caller 认领；这里只建好桥接目录。
     """
     global _KIND, _NAME, _HOST, _HOST_TAG, _ME, _THREAD
     if kind == "nextchat" and name is None:
@@ -241,6 +450,7 @@ def start(kind: str, name: str | None = None) -> int | None:
     _KIND, _NAME, _ME, _THREAD = kind, name, None, None
     _BY_THREAD.clear()
     _TITLES.clear()
+    _BY_IID.clear()
     _HOST = db.host_pid()  # agent 本身的进程：同一个 agent 开的多个 MCP 进程共用一个身份
     _HOST_TAG = None
     if kind == "codex":
@@ -252,6 +462,13 @@ def start(kind: str, name: str | None = None) -> int | None:
     elif kind == "dsh":
         _HOST_TAG = "dsh"  # dsh 开着就能叫醒它的任何会话（插件用 sessionController.prompt 发进去）
     atexit.register(_release)
+    if kind == bridge.KIND:
+        # 桥接身份不在 _release 里标离线（它们在不在线只看心跳）；兜底身份（_ME）照常
+        try:
+            bridge.ensure()
+        except OSError as e:
+            print(f"kopitiam：建不了桥接目录 {bridge.bridge_dir()}：{e}", file=sys.stderr)  # stdout 是 MCP 协议
+        return None
     if _per_thread():
         if _HOST_TAG in ("codex-desktop", "dsh"):  # daemon 托管的不接：要看命令行窗口开没开
             db.adopt(kind, _HOST_TAG, _HOST)
@@ -263,4 +480,4 @@ def start(kind: str, name: str | None = None) -> int | None:
 def run(kind: str, name: str | None = None) -> None:
     """MCP 进程入口：认领身份 → stdio 事件循环。"""
     start(kind, name)
-    mcp.run()  # 默认 stdio
+    (bridge_mcp if kind == bridge.KIND else mcp).run()  # 默认 stdio

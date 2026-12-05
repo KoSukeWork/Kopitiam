@@ -8,14 +8,14 @@ from typing import Callable
 
 from .. import db
 from ..config import WAKE_INTERVAL, WAKE_MAX_ROUNDS
-from . import agy, claude, codex, detector, dsh, pi, signals
+from . import agy, claude, claude_bridge, codex, detector, dsh, pi, signals
 from .detector import WakeCall
 
 # 每个适配器：check(agent) -> 叫不醒的原因或 None；wake(call) -> 结果说明或 None（= 已叫醒），失败抛异常；
 # 可选 hint(agent) -> 能叫醒但有限制时的说明（给网页显示）；可选 remind() -> 定时调用（Codex 用来弹通知）；
 # 可选 typed() -> 每轮感知之前，把接收端记下的「用户在 agent 窗口里打了字」交给感知模块（pi、dsh）
 # 可选 defer(agent) -> 当前要暂缓叫醒的原因，或 None（照常叫醒）
-ADAPTERS = {"claude": claude, "codex": codex, "dsh": dsh, "pi": pi, "agy": agy}
+ADAPTERS = {"claude": claude, "codex": codex, "dsh": dsh, "pi": pi, "agy": agy, "claude-bridge": claude_bridge}
 # 不打算做自动唤醒的 agent：网页上直接写明怎么让它读消息
 UNSUPPORTED = {"nextchat": "NextChat 不能自动唤醒：在它的对话里说「看一下聊天室」，它才会去读"}
 HEARTBEAT = 10  # 每隔几秒在库里记一次「自动唤醒在运行」，网页据此提示有没有在跑
@@ -168,6 +168,7 @@ class WakeService:
                     beat = time.time()
                 if time.time() - swept >= CLEANUP:
                     signals.cleanup()
+                    claude_bridge.cleanup()  # 桥接目录：过期的唤醒文件、停了心跳的会话、30 天前的副本
                     swept = time.time()
                 if time.time() - reminded >= REMIND:
                     method = "remind_manual" if detector.paused() else "remind"

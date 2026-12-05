@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import backup, db, peer
+from . import backup, bridge, db, peer
 from .config import FILE_MAX, PEER_PORT, WEB_PORT, data_dir, files_dir, safe
 from .db import Chat
 from .wake import board, detector
@@ -149,6 +149,10 @@ def make_server(port: int = WEB_PORT, *, peer_host: str = "0.0.0.0", peer_port: 
         db.purge_stale()  # 启动时清理很久不用、又没有消息的旧身份
     except Exception:
         pass
+    try:
+        bridge.ensure()  # 桥接目录（kopitiam mcp --kind claude-bridge 用，见 bridge.py）：用户要把它共享出去
+    except OSError as e:
+        print(f"警告：建不了桥接目录 {bridge.bridge_dir()}：{e}")
     token = _web_token()
     user = db.user_id()
     service = peer.PeerService(peer_host, peer_port)

@@ -6,7 +6,8 @@ import sys
 
 from .config import PEER_PORT, WEB_PORT
 
-KINDS = ["claude", "codex", "pi", "dsh", "nextchat", "agy", "agent"]
+# claude-bridge：桥接模式，接入只能通过插件宿主调用本机 MCP、通过共享文件夹交换文件的 Claude Code（见 bridge.py）
+KINDS = ["claude", "codex", "pi", "dsh", "nextchat", "agy", "agent", "claude-bridge"]
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -17,7 +18,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     pm = sub.add_parser("mcp", help="启动 stdio MCP server（给 agent 用）")
     pm.add_argument("--kind", required=True, choices=KINDS, help="自己是哪种 agent")
-    pm.add_argument("--name", default=None, help="固定名字（可选）")
+    pm.add_argument("--name", default=None, help="固定名字（可选；claude-bridge 只用于没带会话信息的调用，默认 claude-app）")
 
     pw = sub.add_parser("web", help="启动本地网页")
     pw.add_argument("--port", type=int, default=WEB_PORT, help=f"网页端口（默认 {WEB_PORT}）")
@@ -99,6 +100,12 @@ def _run_wake() -> int:
 
     def show(call, err) -> None:
         print(f"{'叫醒失败' if err else '已叫醒'} {call.name}：{err or call.text}", flush=True)
+
+    from . import bridge
+    try:
+        bridge.ensure()  # 桥接模式的唤醒要用桥接目录
+    except OSError as e:
+        print(f"警告：建不了桥接目录 {bridge.bridge_dir()}：{e}", flush=True)
 
     print("自动唤醒已启动（Ctrl+C 退出）", flush=True)
     try:

@@ -251,12 +251,16 @@ def redact(text: str) -> str:
 
 from . import agy, claude, codex, dsh, pi  # noqa: E402  (需要先定义 Event/ExportError)
 
-PARSERS = {"claude": claude, "codex": codex, "pi": pi, "dsh": dsh, "agy": agy}
+# claude-bridge：桥接模式接入的 Claude Code（见 bridge.py），记录格式和 claude 一样
+PARSERS = {"claude": claude, "codex": codex, "pi": pi, "dsh": dsh, "agy": agy, "claude-bridge": claude}
 
 
 def export_context(kind: str, cwd: str, agent_name: str, mode: str = "clean",
-                   session_file: str | None = None) -> tuple[Path, dict]:
-    """导出成 Markdown 文件，返回 (输出路径, stats)。stats: 轮数 / 字节数 / 来源文件名。"""
+                   session_file: str | None = None, out_dir: Path | None = None) -> tuple[Path, dict]:
+    """导出成 Markdown 文件，返回 (输出路径, stats)。stats: 轮数 / 字节数 / 来源文件名。
+
+    out_dir：输出到哪个文件夹，默认 FILES_DIR（桥接模式输出到桥接目录 exports/）。
+    """
     if mode not in TRUNC:
         raise ExportError(f"未知模式：{mode}（clean / full）")
     if session_file:
@@ -294,7 +298,7 @@ def export_context(kind: str, cwd: str, agent_name: str, mode: str = "clean",
         "exported_at": now,
     })
     md = redact(md)  # 渲染完再遮盖，所有内容都会经过
-    out_dir = files_dir()
+    out_dir = out_dir or files_dir()
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / f"export_{now:%Y%m%d-%H%M%S}_{safe(agent_name)}.md"
     out.write_text(md, encoding="utf-8")
