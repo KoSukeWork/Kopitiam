@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.request
@@ -548,6 +549,38 @@ def test_6_attachments_are_copied_into_the_bridge(server, proj, home):
     assert Path(path).parent == home / "files" and (box / "log.txt").is_file()
 
 
+def test_bridge_attachments_only_accept_shared_file_areas(server, proj, home):
+    root = bridge.bridge_dir()
+    outside = home / "local-only.txt"
+    outside.write_text("local", encoding="utf-8")
+    args = {"text": "附件", "to": ["user"]}
+
+    for who in (caller(A, proj), None):
+        for path in (outside, root / "outbox" / ".." / "kopitiam.json", Path("local-only.txt")):
+            out = call("kopitiam_send", args | {"files": [str(path)]}, who=who)
+            assert out.startswith("错误：files 必须是 "), out
+    with closing(db.connect()) as c:
+        assert c.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+
+    for folder in ("outbox", "files", "exports"):
+        allowed = root / folder / "attachment.txt"
+        allowed.write_text("shared", encoding="utf-8")
+        assert call("kopitiam_send", args | {"files": [str(allowed)]}).endswith("（附件 1 个）")
+
+
+def test_bridge_file_guard_rejects_links_out_of_shared_area(server, home):
+    outside = home / "local-only"
+    outside.mkdir()
+    (outside / "note.txt").write_text("local", encoding="utf-8")
+    link = bridge.bridge_dir() / "outbox" / "linked"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError, match="files 必须是"):
+        bridge.input_file(str(link / "note.txt"), "files", *bridge.ATTACHMENT_DIRS)
+
+
 # ---- 验收 7：导出 ----
 
 
@@ -574,6 +607,14 @@ def test_7_export_from_transcript_copy(server, proj):
     assert "# 上下文导出：claude@Def" in md and "- agent：claude" in md
     assert "把登录页改成深色" in md and "好的，已经改成深色了。" in md
     assert f"kopitiam_send(files=[{exported}])" in out
+    assert call("kopitiam_send", {"text": "交接", "to": ["user"], "files": [str(exported)]}, who=me).endswith("（附件 1 个）")
+
+    for path in (proj / "sess-1.jsonl", transcript.with_name("sess-2.jsonl"),
+                 transcript.parent.parent / B / transcript.name):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(transcript.read_text(encoding="utf-8"), encoding="utf-8")
+        assert call("kopitiam_export_context", {"session_file": str(path)}, who=me).startswith(
+            "错误：session_file 必须是 ")
 
     out = call("kopitiam_export_context", {}, who=me)
     assert out.startswith("错误：没有拿到这次对话的记录文件") and "handoff.md" in out

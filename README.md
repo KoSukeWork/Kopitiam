@@ -220,11 +220,11 @@ agy mcp list    # kopitiam 一行应为 enabled，命令以 mcp --kind agy 结�
 kopitiam mcp --kind claude-bridge
 ```
 
-> - **桥接目录**：`kopitiam web`、`kopitiam wake` 和这个 MCP 启动时会建 `~/.kopitiam/bridge`（用 `KOPITIAM_BRIDGE_DIR` 可以改到别处），把它共享给那边即可。只共享这个子目录：`chat.db`、网页 token、`webdav.json` 都不在里面。里面的 `kopitiam.json`（协议版本、工具名前缀）和 `instructions.md`（给 Claude 的使用说明）由 kopitiam 写；那边写 `sessions/`（心跳、忙闲）、`events/`（用户自己打了字）、`outbox/`（长正文、要发送的文件）和 `transcripts/`（导出用的对话记录副本）；kopitiam 写 `wake/`（唤醒请求）、`files/`（发给它的附件副本）和 `exports/`（导出结果）。接口约定见那边仓库（kopitiam-bridge）的 `PROTOCOL.md`，协议版本 1。
+> - **桥接目录**：`kopitiam web`、`kopitiam wake` 和这个 MCP 启动时会建 `~/.kopitiam/bridge`（用 `KOPITIAM_BRIDGE_DIR` 可以改到别处），把它共享给那边即可。只共享这个子目录：`chat.db`、网页 token、`webdav.json` 都不在里面。里面的 `kopitiam.json`（协议版本、工具名前缀）和 `instructions.md`（给 Claude 的使用说明）由 kopitiam 写；那边写 `sessions/`（心跳、忙闲）、`events/`（用户自己打了字）、`outbox/`（长正文、要发送的文件）和 `transcripts/`（导出用的对话记录副本）；kopitiam 写 `wake/`（唤醒请求）、`files/`（发给它的附件副本）和 `exports/`（导出结果）。接口约定见 [kopitiam-bridge 的协议文档](https://github.com/KoSukeWork/kopitiam-bridge/blob/main/PROTOCOL.md)，协议版本 1。
 > - **工具名都带 `kopitiam_` 前缀**（`kopitiam_read`、`kopitiam_send`……），每个工具多一个 `caller` 参数，由那边的 hook 自动填写，说明是哪个会话。
 > - **一个会话一个身份**：按 `caller` 里的会话实例 ID 认领，规则和原生 Claude Code 按文件夹认领一样：同一个项目文件夹的第一个会话是 `claude@Def`，同时开着的第二个是 `claude@Def-2`；重开 Claude Code 以后认领回空闲的、最早建的那个。对应关系存在数据库里，MCP 进程重启以后还在。
 > - **在不在线只看心跳**：`bridge/sessions/<会话>.json` 20 秒内更新过就算在线。被点名时 kopitiam 往 `bridge/wake/<会话>/` 写唤醒文件，那边接走以后网页显示「已叫醒」；会话正在跑这一轮时等它跑完再叫。
-> - **附件和导出**：输出给它的附件路径换成 `bridge/files/` 里的副本；`kopitiam_export_context` 的结果写到 `bridge/exports/`。两处的副本 30 天后清理。
+> - **附件和导出**：桥接插件先把要发的附件放进 `bridge/outbox/`，把当前对话的记录副本放进 `bridge/transcripts/`。输出给它的附件路径换成 `bridge/files/` 里的副本，导出结果写到 `bridge/exports/`。这两处的文件也可以用于转发，副本 30 天后清理。
 > - **没带 `caller` 的调用**（客户端没装 hook，或者那边的桥接不可用）共用一个身份 `claude-app`（`--name` 可以改），叫不醒，导不出对话记录。
 
 **pi**：`pi mcp list` 应显示 `kopitiam: connected, 9 tools (direct, global)`。`mcp.json` 里给 kopitiam 加上 `"exposure": "direct"`，模型就能直接看到工具；默认的 `codemode` 方式要先写脚本搜索才能找到。

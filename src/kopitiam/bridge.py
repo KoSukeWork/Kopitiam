@@ -38,6 +38,7 @@ SHARED_TTL = 30 * 24 * 3600      # files/、exports/ 里的副本留这么久（
 INSTRUCTIONS_MAX = 8 * 1024
 IID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SUBDIRS = ("sessions", "events", "wake", "outbox", "transcripts", "files", "exports")
+ATTACHMENT_DIRS = ("outbox", "files", "exports")
 
 CALLER_HELP = "由系统自动填写，调用时省略。"
 FALLBACK_REASON = "这个客户端只能手动让它看聊天室"
@@ -241,15 +242,51 @@ def exports_dir() -> Path:
     return path
 
 
+# ---- 读取桥接客户端提交的文件 ----
+
+def input_file(path: str, field: str, *folders: str, filename: str | None = None) -> Path:
+    """只接受授权子目录里的文件，按解析后的路径限制链接和相对路径。"""
+    shared = bridge_dir()
+    resolved = shared.resolve()
+    roots = [resolved / folder for folder in folders]
+
+    def allowed(target: Path, places: list[Path]) -> bool:
+        if filename is not None:
+            return target == places[0] / filename
+        return any(target != place and target.is_relative_to(place) for place in places)
+
+    source = Path(path)
+    places = "、".join(str(root) for root in roots)
+    error = f"{field} 必须是 {places} 里面的文件"
+    # 在访问路径前先拒绝共享目录外的输入，解析链接后再检查一次。
+    if not source.is_absolute():
+        raise ValueError(error)
+    logical = Path(os.path.abspath(source))
+    if not (allowed(logical, roots) or allowed(logical, [shared / folder for folder in folders])):
+        raise ValueError(error)
+    target = source.resolve()
+    if not allowed(target, roots):
+        raise ValueError(error)
+    if not target.exists():
+        raise ValueError(f"找不到 {field}：{path}")
+    if not target.is_file():
+        raise ValueError(f"{field} 必须是普通文件：{path}")
+    return target
+
+
+def transcript_file(path: str, iid: str, session_id: str | None) -> Path:
+    """桥接调用只导出该会话放在共享目录里的记录副本。"""
+    if not valid_iid(iid) or not isinstance(session_id, str) or not session_id:
+        raise ValueError("没有拿到当前对话的记录标识")
+    name = re.sub(r"[^A-Za-z0-9_-]", "_", session_id)[:64]
+    return input_file(path, "session_file", f"transcripts/{iid}", filename=f"{name}.jsonl")
+
+
 # ---- kopitiam_send 的 text_file：那边把太长的正文写进 outbox/<uuid>/text.txt ----
 
 def read_text_file(path: str) -> str:
     """读 text_file 的正文。必须在 outbox/ 下面（先规范化，防止 .. 之类跳出去）。不行就抛 ValueError（给 agent 看的说明）。"""
-    outbox = bridge_dir() / "outbox"
-    root = os.path.normcase(os.path.realpath(outbox))
-    target = os.path.normcase(os.path.realpath(path)) if os.path.isabs(path) else ""
-    if not target.startswith(root + os.sep):
-        raise ValueError(f"text_file 必须是 {outbox} 里面的文件：{path}")
+    target = input_file(path, "text_file", "outbox")
     try:
         size = os.path.getsize(target)
         if size > TEXT_MAX * 4:  # UTF-8 一个字最多 4 字节：肯定超过 TEXT_MAX 字，不用整个读进来

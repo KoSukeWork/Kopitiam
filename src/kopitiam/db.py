@@ -1623,10 +1623,12 @@ class Chat:
             out, stats = run_export(kind, cwd, name, mode=mode, session_file=session_file, out_dir=out_dir)
         except ExportError as e:
             return f"错误：{e}"
+        verify = ("请先打开开头确认是当前对话。" if kind == bridge.KIND else
+                  "请先打开开头确认是不是当前对话；如果不是，用 session_file 参数指定。")
         return (
             f"已导出 → {out}\n"
             f"（{kind} 记录：{stats['source']}，{stats['turns']} 轮，{_fmt_size(stats['bytes'])}，模式 {mode}）\n"
-            "请先打开开头确认是不是当前对话；如果不是，用 session_file 参数指定。\n"
+            f"{verify}\n"
             f"用 {self._t('send')}(files=[{out}]) 发给对方。"
         )
 

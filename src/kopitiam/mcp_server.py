@@ -358,6 +358,8 @@ def _b_send(me: int, text: str, to, files, group, text_file: str | None) -> str:
             text = bridge.read_text_file(text_file)
         except ValueError as e:
             return f"错误：{e}"
+    if files:
+        files = [str(bridge.input_file(path, "files", *bridge.ATTACHMENT_DIRS)) for path in files]
     return _bchat().send(me, text, to, files, group)
 
 
@@ -419,16 +421,18 @@ def kopitiam_set_cwd(path: str, caller: Caller = None) -> str:
     "把自己当前的对话记录导出成 Markdown 文件（交接任务用）。clean 只保留正文和简短的调用记录。\n"
     "导出以后先打开文件确认内容，再用 kopitiam_send(files=[…]) 发出去。"))
 def kopitiam_export_context(mode: str = "clean", session_file: SessionFile = None, caller: Caller = None) -> str:
-    return _bcall(caller, _b_export, mode, session_file)
+    session_id = caller.get("session_id") if isinstance(caller, dict) else None
+    return _bcall(caller, _b_export, mode, session_file, session_id)
 
 
-def _b_export(me: int, mode: str, session_file: str | None) -> str:
+def _b_export(me: int, mode: str, session_file: str | None, session_id: str | None) -> str:
     row = _row(me)
     if row["host"] != bridge.HOST or not session_file:
         why = "没有拿到这次对话的记录文件" if row["host"] == bridge.HOST else "这个客户端没有带上会话信息"
         return (f"错误：{why}，导不出对话记录。请把目标、进度、下一步写成一份 handoff.md，"
                 "再用 kopitiam_send(files=[…]) 发出去。")
-    return _bchat().export_context(me, mode, session_file, out_dir=bridge.exports_dir())
+    transcript = bridge.transcript_file(session_file, row["thread_id"], session_id)
+    return _bchat().export_context(me, mode, str(transcript), out_dir=bridge.exports_dir())
 
 
 def start(kind: str, name: str | None = None) -> int | None:
