@@ -8,6 +8,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -20,6 +21,7 @@ import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
 from kopitiam import bridge, db, mcp_server
+from kopitiam.relay import Relay
 from kopitiam.db import Chat
 from kopitiam.wake import claude_bridge, detector, service
 
@@ -579,6 +581,88 @@ def test_bridge_file_guard_rejects_links_out_of_shared_area(server, home):
         link.symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="files 必须是"):
         bridge.input_file(str(link / "note.txt"), "files", *bridge.ATTACHMENT_DIRS)
+
+
+@pytest.fixture
+def relay_pair(server, home, monkeypatch):
+    guest = home / "guest-state" / "relay"
+    monkeypatch.setenv("KOPITIAM_BRIDGE_STATE", str(guest.parent))
+    transport = Relay(lambda script: [sys.executable, "-u", "-c", script])
+    monkeypatch.setattr(mcp_server, "_RELAY", transport)
+    try:
+        transport.sync()
+        yield transport, guest
+    finally:
+        transport.close()
+
+
+def test_private_relay_registers_wakes_and_confirms_existing_receipt(relay_pair, proj):
+    transport, guest = relay_pair
+    me = caller(A, proj) | {"project_key": "project-key"}
+    miss = call("kopitiam_whoami", who=me)
+    assert miss.startswith("错误：当前会话尚未登记")
+    heartbeat = guest / "sessions" / f"{A}.json"
+    payload = {"protocol": 1, "iid": A, "wake_ready": True, "busy": False}
+    heartbeat.write_text(json.dumps(payload), encoding="utf-8")
+    who = call("kopitiam_whoami", who=me)
+    assert who.startswith("你是 claude@Def") and "工作目录" not in who
+    service.run_once()
+    Chat().send(db.user_id(), "relay wake", ["claude@Def"])
+    (wake, error), = service.run_once()
+    assert error is None
+    transport.sync()
+    queued = guest / "wake" / A / f"{wake.wake_id}.json"
+    assert json.loads(queued.read_text())["id"] == wake.wake_id
+    assert wake_files(A) == []
+    claude_bridge.remind()
+    assert detector.states()[wake.agent_id]["note"].startswith(claude_bridge.PENDING_NOTE)
+    payload["wake_taken"] = [wake.wake_id]
+    heartbeat.write_text(json.dumps(payload), encoding="utf-8")
+    transport.sync()
+    claude_bridge.remind()
+    assert detector.states()[wake.agent_id]["note"].startswith(claude_bridge.DELIVERED_NOTE)
+    event = guest / "events" / f"{A}-1.json"
+    event.write_text(json.dumps({"protocol": 1, "iid": A, "type": "user_prompt"}), encoding="utf-8")
+    transport.sync()
+    assert (bridge.bridge_dir() / "events" / event.name).exists()
+    transport.sync()
+    assert not event.exists()
+    expired = time.time() - bridge.ONLINE_WINDOW - 2
+    os.utime(heartbeat, (expired, expired))
+    transport.sync()
+    assert call("kopitiam_whoami", who=me).startswith("错误：当前会话尚未登记")
+
+
+def test_private_relay_transfers_files_and_exports_without_host_paths(relay_pair, proj, home):
+    _, guest = relay_pair
+    me = caller(A, proj)
+    (guest / "sessions" / f"{A}.json").write_text(json.dumps({"protocol": 1, "iid": A}), encoding="utf-8")
+    call("kopitiam_whoami", who=me)
+    outbox = guest / "outbox" / "sample"
+    outbox.mkdir()
+    (outbox / "note.txt").write_text("words", encoding="utf-8")
+    out = call("kopitiam_send", {"text": "", "text_file": "bridge:outbox/sample/note.txt", "to": ["user"],
+                                 "files": ["bridge:outbox/sample/note.txt"]}, who=me)
+    assert out == "已发送 #1 → user（附件 1 个）"
+    invalid = call("kopitiam_send", {"text": "check", "files": [str(home / "outside.txt")]}, who=me)
+    assert invalid.startswith("错误：文件必须由当前会话")
+
+    file = home / "attachment.md"
+    file.write_text("# host content", encoding="utf-8")
+    Chat().send(db.user_id(), "relay attachment", ["claude@Def"], [str(file)])
+    out = call("kopitiam_read", who=me)
+    (received,) = list((guest / "files").iterdir())
+    assert str(received) in out and str(home / "files") not in out
+    assert received.read_text() == "# host content"
+
+    transcript = guest / "transcripts" / A / "sess-1.jsonl"
+    transcript.parent.mkdir()
+    transcript.write_text(json.dumps({"type": "user", "message": {"role": "user", "content": "guest text"}}) + "\n")
+    out = call("kopitiam_export_context", {"session_file": f"bridge:transcripts/{A}/sess-1.jsonl"}, who=me)
+    (exported,) = list((guest / "exports").iterdir())
+    assert out.startswith(f"已导出 → {exported}")
+    content = exported.read_text(encoding="utf-8")
+    assert "guest text" in content and "kopitiam-export-" not in content and str(proj) not in content
 
 
 # ---- 验收 7：导出 ----

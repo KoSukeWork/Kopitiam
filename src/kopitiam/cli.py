@@ -19,6 +19,8 @@ def build_parser() -> argparse.ArgumentParser:
     pm = sub.add_parser("mcp", help="启动 stdio MCP server（给 agent 用）")
     pm.add_argument("--kind", required=True, choices=KINDS, help="自己是哪种 agent")
     pm.add_argument("--name", default=None, help="固定名字（可选；claude-bridge 只用于没带会话信息的调用，默认 claude-app）")
+    pm.add_argument("--bridge-transport", choices=("shared", "cage"), default="shared",
+                    help="claude-bridge 的传输方式")
 
     pw = sub.add_parser("web", help="启动本地网页")
     pw.add_argument("--port", type=int, default=WEB_PORT, help=f"网页端口（默认 {WEB_PORT}）")
@@ -62,8 +64,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.cmd == "mcp":
+        if args.bridge_transport != "shared" and args.kind != "claude-bridge":
+            parser.error("--bridge-transport 只用于 --kind claude-bridge")
         from .mcp_server import run
-        run(args.kind, args.name)
+        run(args.kind, args.name, transport=args.bridge_transport)
     if args.cmd == "web":
         from .web import run
         run(args.port, open_browser=not args.no_open,

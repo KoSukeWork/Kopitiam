@@ -214,7 +214,15 @@ agy mcp list    # kopitiam 一行应为 enabled，命令以 mcp --kind agy 结�
 
 接入后可以按「自动唤醒 → agy 安装」安装 relay。重开 agy，在对话里说「调用 kopitiam 的 whoami」，第一次调用时会注册对应的对话身份，名字按启动目录取，比如 `agy@shop-web`。`export_context` 按对话 ID 找 `~/.gemini/antigravity-cli/brain/<ID>/.system_generated/logs/transcript.jsonl`。
 
-**桥接模式（claude-bridge）**：给访问不了本机网络、也看不到本机进程的 Claude Code 用（比如跑在虚拟机里，只能通过插件宿主调用本机的 MCP、通过共享文件夹交换文件）。插件宿主在本机启动：
+**桥接模式（claude-bridge）**适合无法访问本机网络和进程的 Claude Code。Cage 插件默认使用 `cage run` 的本机通道交换心跳、唤醒和文件，安装后无需挂载桥接目录。安装步骤和协议见 [kopitiam-bridge](https://github.com/KoSukeWork/kopitiam-bridge)。
+
+使用 Cage 的本机通道时，插件宿主启动：
+
+```powershell
+kopitiam mcp --kind claude-bridge --bridge-transport cage
+```
+
+已有的共享目录接入仍使用原命令：
 
 ```powershell
 kopitiam mcp --kind claude-bridge

@@ -1076,9 +1076,10 @@ class Chat:
     share：把输出里的附件路径换成别处的副本（桥接模式：桥接目录 files/ 里的，见 bridge.share_file）。
     """
 
-    def __init__(self, tool_prefix: str = "", share=None):
+    def __init__(self, tool_prefix: str = "", share=None, *, private_paths: bool = False):
         self.tool_prefix = tool_prefix
         self.share = share
+        self.private_paths = private_paths
 
     def _t(self, name: str) -> str:
         return self.tool_prefix + name
@@ -1129,8 +1130,9 @@ class Chat:
                 c.execute("ROLLBACK")
                 raise
         unread = sum(1 for r in rows if self._visible(r["to_ids"], me))
+        cwd = "" if self.private_paths else f"，工作目录 {me_row['cwd']}"
         out = (
-            f"你是 {me_row['name']}（{me_row['kind']}，工作目录 {me_row['cwd']}）。"
+            f"你是 {me_row['name']}（{me_row['kind']}{cwd}）。"
             f"未读消息 {unread} 条。"
         )
         if groups:
@@ -1156,7 +1158,8 @@ class Chat:
         titles = _titles(shown)
         lines = []
         for r in shown:
-            where = r["cwd"] + (f"（对话：{titles[r['id']]}）" if r["id"] in titles else "")
+            where = "" if self.private_paths else r["cwd"] + (
+                f"（对话：{titles[r['id']]}）" if r["id"] in titles else "")
             if r["name"] == "user":
                 lines.append(f"● {r['name']:<{w_name}}  {r['kind']:<{w_kind}}  —  （用户，网页）")
             elif is_online(r):
@@ -1544,7 +1547,8 @@ class Chat:
                 if t["kind"] != me_row["kind"]:
                     raise _Fail(f"错误：只能换成 {me_row['kind']} 类的身份，{name} 是 {t['kind']}")
                 if not _same_dir(t, me_row):
-                    raise _Fail(f"错误：只能换成同一个文件夹里的身份，{name} 在 {t['launch_cwd']}")
+                    detail = "" if self.private_paths else f"，{name} 在 {t['launch_cwd']}"
+                    raise _Fail(f"错误：只能换成同一个文件夹里的身份{detail}")
                 if not _usable(t, me_row["pid"]):
                     raise _Fail(f"错误：{name} 正被别的 agent 用着，不能换")
                 sets = ", ".join(f"{k}=?" for k in self._SWAP)
@@ -1589,7 +1593,7 @@ class Chat:
     # ---- 6.8 export_context（渲染在 export 包里，这里只做包装） ----
 
     def export_context(self, me: int, mode: str = "clean",
-                       session_file: str | None = None, *, out_dir: Path | None = None) -> str:
+                       session_file: str | None = None, *, out_dir: Path | None = None, present=None) -> str:
         """out_dir：导出文件放哪里（默认 FILES_DIR；桥接模式放桥接目录 exports/）。"""
         from .export import ExportError, export_context as run_export
 
@@ -1620,16 +1624,18 @@ class Chat:
             if found:
                 session_file, cwd = str(found), found_in.header_cwd(found) or cwd
         try:
-            out, stats = run_export(kind, cwd, name, mode=mode, session_file=session_file, out_dir=out_dir)
+            out, stats = run_export(kind, cwd, name, mode=mode, session_file=session_file, out_dir=out_dir,
+                                    private_paths=self.private_paths)
         except ExportError as e:
             return f"错误：{e}"
         verify = ("请先打开开头确认是当前对话。" if kind == bridge.KIND else
                   "请先打开开头确认是不是当前对话；如果不是，用 session_file 参数指定。")
+        shown = present(out) if present else out
         return (
-            f"已导出 → {out}\n"
+            f"已导出 → {shown}\n"
             f"（{kind} 记录：{stats['source']}，{stats['turns']} 轮，{_fmt_size(stats['bytes'])}，模式 {mode}）\n"
             f"{verify}\n"
-            f"用 {self._t('send')}(files=[{out}]) 发给对方。"
+            f"用 {self._t('send')}(files=[{shown}]) 发给对方。"
         )
 
     # ---- 网页用的读取接口（不改变任何人的 last_read） ----

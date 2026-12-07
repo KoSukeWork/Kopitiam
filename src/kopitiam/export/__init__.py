@@ -256,7 +256,8 @@ PARSERS = {"claude": claude, "codex": codex, "pi": pi, "dsh": dsh, "agy": agy, "
 
 
 def export_context(kind: str, cwd: str, agent_name: str, mode: str = "clean",
-                   session_file: str | None = None, out_dir: Path | None = None) -> tuple[Path, dict]:
+                   session_file: str | None = None, out_dir: Path | None = None, *,
+                   private_paths: bool = False) -> tuple[Path, dict]:
     """导出成 Markdown 文件，返回 (输出路径, stats)。stats: 轮数 / 字节数 / 来源文件名。
 
     out_dir：输出到哪个文件夹，默认 FILES_DIR（桥接模式输出到桥接目录 exports/）。
@@ -293,8 +294,8 @@ def export_context(kind: str, cwd: str, agent_name: str, mode: str = "clean",
     md, turns = render(events, mode, {
         "agent": agent_name,
         "kind": used,
-        "cwd": cwd,
-        "source": str(path),
+        "cwd": "当前会话" if private_paths else cwd,
+        "source": path.name if private_paths else str(path),
         "exported_at": now,
     })
     md = redact(md)  # 渲染完再遮盖，所有内容都会经过

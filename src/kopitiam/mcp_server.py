@@ -13,15 +13,18 @@ import json
 import os
 import re
 import sys
+import tempfile
 from contextlib import closing
-from pathlib import PureWindowsPath
+from pathlib import Path, PureWindowsPath
 from typing import Annotated
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from . import bridge, db
+from .config import FILE_MAX, FILES_MAX, TEXT_MAX
 from .db import Chat
+from .relay import Relay, RelayError
 from .wake.agy_markers import mark_claimed
 
 INSTRUCTIONS = """本地聊天室，用于和其他 coding agent 及用户沟通。
@@ -239,6 +242,7 @@ def _release() -> None:
 # 注意：这里输出的所有文字（工具说明、参数说明、结果、错误）都不能出现那边规定的禁用词（见 bridge.py 开头）。
 
 _BY_IID: dict[str, int] = {}  # iid → agent id。只是缓存：每次调用都核对库里的绑定还在不在
+_RELAY: Relay | None = None
 
 Caller = Annotated[dict | None, Field(description=bridge.CALLER_HELP)]
 TextFile = Annotated[str | None, Field(description="正文太长时由系统自动改成文件，调用时省略。")]
@@ -274,7 +278,8 @@ def _bridge_me(caller) -> int:
     if caller is None:
         # 兜底身份：客户端没装 hook，或者那边的桥接不可用。在线按进程（插件宿主活着就算）
         if _ME is None or _row(_ME) is None:
-            _ME = db.claim(kind=bridge.KIND, cwd=os.getcwd(), name=_NAME or bridge.FALLBACK_NAME, pid=_HOST)
+            cwd = "共用会话" if _RELAY else os.getcwd()
+            _ME = db.claim(kind=bridge.KIND, cwd=cwd, name=_NAME or bridge.FALLBACK_NAME, pid=_HOST)
         return _ME
     if not isinstance(caller, dict):
         raise _Refuse("错误：caller 应该是一个对象（它由系统自动填写，调用时省略即可）")
@@ -285,10 +290,16 @@ def _bridge_me(caller) -> int:
     iid = caller.get("iid")
     if not bridge.valid_iid(iid):
         raise _Refuse("错误：caller 里的 iid 不合法")
+    if _RELAY:
+        _RELAY.require_session(iid)
     row = _row(_BY_IID[iid]) if iid in _BY_IID else None
     # 第一次见到；身份被永久删除了；别的会话用 switch_identity 把它换走了：按规则重新认领
     if row is None or row["thread_id"] != iid or row["host"] != bridge.HOST:
         key, cwd, project = _project(caller)
+        if _RELAY:
+            project_key = caller.get("project_key")
+            key = f"bridge:{project_key}" if bridge.valid_iid(project_key) else f"bridge:{project}"
+            cwd = project
         _BY_IID[iid] = db.claim_bridge(iid, key, cwd, project)
     return _BY_IID[iid]
 
@@ -298,13 +309,26 @@ def _bcall(caller, fn, *args, **kwargs) -> str:
         return fn(_bridge_me(caller), *args, **kwargs)
     except _Refuse as e:
         return str(e)
+    except RelayError as e:
+        return f"错误：{e}"
     except Exception as e:
+        if _RELAY:
+            return "错误：会话连接无法完成这次操作"
         return f"错误：{e}"
 
 
 def _bchat() -> Chat:
     """输出里的工具名带前缀，附件路径换成桥接目录 files/ 里的副本（那边只看得到桥接目录）。"""
+    if _RELAY:
+        return Chat(tool_prefix=bridge.TOOL_PREFIX, share=_relay_attachment, private_paths=True)
     return Chat(tool_prefix=bridge.TOOL_PREFIX, share=bridge.share_file)
+
+
+def _relay_attachment(path: str) -> str:
+    try:
+        return _RELAY.publish(path, "files")
+    except RelayError:
+        return "附件暂时无法传送，请稍后查看历史消息"
 
 
 def _wake_line(me: int) -> str:
@@ -351,9 +375,29 @@ def kopitiam_send(text: str, to: list[str] | None = None, files: list[str] | Non
 
 
 def _b_send(me: int, text: str, to, files, group, text_file: str | None) -> str:
+    if text_file and text:
+        return "错误：text 和 text_file 只能用一个"
+    if _RELAY:
+        if text_file:
+            _, data = _RELAY.read(text_file, "outbox", TEXT_MAX * 4)
+            try:
+                text = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                return "错误：正文文件必须是 UTF-8 文本"
+        if not files:
+            return _bchat().send(me, text, to, group=group)
+        if len(files) > FILES_MAX:
+            return f"错误：附件最多 {FILES_MAX} 个。"
+        with tempfile.TemporaryDirectory(prefix="kopitiam-input-") as folder:
+            paths, names = [], []
+            for index, reference in enumerate(files):
+                name, data = _RELAY.read(reference, "outbox", FILE_MAX)
+                path = Path(folder) / f"{index}_{name}"
+                path.write_bytes(data)
+                paths.append(str(path))
+                names.append(name)
+            return _bchat().send(me, text, to, paths, group, orig_names=names)
     if text_file:
-        if text:
-            return "错误：text 和 text_file 只能用一个"
         try:
             text = bridge.read_text_file(text_file)
         except ValueError as e:
@@ -414,6 +458,8 @@ def _b_switch(me: int, name: str | None) -> str:
 
 @bridge_mcp.tool(name="kopitiam_set_cwd", description="修正自己的工作目录。必须是已存在的文件夹。")
 def kopitiam_set_cwd(path: str, caller: Caller = None) -> str:
+    if _RELAY:
+        return _bcall(caller, lambda me: "工作目录由当前会话提供。")
     return _bcall(caller, lambda me: _bchat().set_cwd(me, path))
 
 
@@ -431,6 +477,17 @@ def _b_export(me: int, mode: str, session_file: str | None, session_id: str | No
         why = "没有拿到这次对话的记录文件" if row["host"] == bridge.HOST else "这个客户端没有带上会话信息"
         return (f"错误：{why}，导不出对话记录。请把目标、进度、下一步写成一份 handoff.md，"
                 "再用 kopitiam_send(files=[…]) 发出去。")
+    if _RELAY:
+        if not isinstance(session_id, str) or not session_id:
+            return "错误：没有拿到当前对话的记录标识"
+        name, data = _RELAY.transcript(session_file, row["thread_id"], session_id)
+        with tempfile.TemporaryDirectory(prefix="kopitiam-export-") as folder:
+            transcript = Path(folder) / name
+            transcript.write_bytes(data)
+            return _bchat().export_context(
+                me, mode, str(transcript), out_dir=bridge.exports_dir(),
+                present=lambda path: _RELAY.publish(path, "exports"),
+            )
     transcript = bridge.transcript_file(session_file, row["thread_id"], session_id)
     return _bchat().export_context(me, mode, str(transcript), out_dir=bridge.exports_dir())
 
@@ -481,7 +538,16 @@ def start(kind: str, name: str | None = None) -> int | None:
     return _ME
 
 
-def run(kind: str, name: str | None = None) -> None:
+def run(kind: str, name: str | None = None, *, transport: str = "shared") -> None:
     """MCP 进程入口：认领身份 → stdio 事件循环。"""
+    global _RELAY
     start(kind, name)
-    (bridge_mcp if kind == bridge.KIND else mcp).run()  # 默认 stdio
+    if kind == bridge.KIND and transport == "cage":
+        _RELAY = Relay()
+        _RELAY.start()
+    try:
+        (bridge_mcp if kind == bridge.KIND else mcp).run()  # 默认 stdio
+    finally:
+        if _RELAY:
+            _RELAY.close()
+            _RELAY = None
