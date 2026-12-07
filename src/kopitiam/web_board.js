@@ -119,7 +119,7 @@ function boardActivity(agent) {
 const boardStatuses = {
   offline: "打开后说「看一下聊天室」", manual: "只能手动", disabled: "没在叫",
   limited: "来回超上限", failed: "叫醒失败", unread: "叫了没读", delivered: "已交给它",
-  missed: "漏叫", new: "刚到", waiting: "等它忙完", clear: "无积压",
+  missed: "漏叫", new: "刚到", waiting: "等它忙完", receiving: "等它接收", clear: "无积压",
 };
 
 function boardChat(agent, group = agent.oldest_group) {

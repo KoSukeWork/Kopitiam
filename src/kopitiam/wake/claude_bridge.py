@@ -66,16 +66,11 @@ def defer(agent: dict) -> str | None:
     return BUSY_NOTE if activity(agent)["busy"] is True else None
 
 
-def wake_id(call) -> str:
-    base = f"{max(call.message_ids):012d}-{call.agent_id}"
-    return f"{base}-m{call.manual_id}" if call.manual_id else base
-
-
 def wake(call) -> str:
     iid = call.thread_id if call.host == bridge.HOST else None
     if not bridge.valid_iid(iid):
         raise RuntimeError("这个身份没有对应的会话")
-    wid = wake_id(call)
+    wid = call.wake_id
     body = {"protocol": bridge.PROTOCOL, "id": wid, "text": call.text, "upto": max(call.message_ids),
             "name": call.name, "senders": call.senders, "count": len(call.message_ids)}
     bridge.atomic_write(bridge.bridge_dir() / "wake" / iid / f"{wid}.json", json.dumps(body, ensure_ascii=False))
@@ -86,17 +81,17 @@ def remind() -> None:
     """写出去的唤醒被那边接走了（wake_taken 里有它的编号）：网页上改成「已叫醒」。"""
     with closing(db.connect()) as c:
         rows = c.execute(
-            "SELECT a.id, a.thread_id, w.woken_upto, w.note FROM agents a JOIN wake_state w ON w.agent_id=a.id"
-            " WHERE a.kind=? AND a.host=? AND w.note LIKE ?", (bridge.KIND, bridge.HOST, PENDING_NOTE + "%")).fetchall()
+            "SELECT a.id, a.thread_id, w.woken_id, w.note FROM agents a JOIN wake_state w ON w.agent_id=a.id"
+            " WHERE a.kind=? AND a.host=? AND w.woken_id IS NOT NULL AND w.note LIKE ?",
+            (bridge.KIND, bridge.HOST, PENDING_NOTE + "%")).fetchall()
         for r in rows:
             got = bridge.session(r["thread_id"])
             taken = got[1].get("wake_taken") if got else None
-            if not isinstance(taken, list):
-                continue
-            base = f"{r['woken_upto']:012d}-{r['id']}"
-            if any(isinstance(t, str) and (t == base or t.startswith(base + "-m")) for t in taken):
-                c.execute("UPDATE wake_state SET note=? WHERE agent_id=? AND note=?",
-                          (DELIVERED_NOTE + r["note"][len(PENDING_NOTE):], r["id"], r["note"]))
+            if isinstance(taken, list) and r["woken_id"] in taken:
+                c.execute("UPDATE wake_state SET note=? WHERE agent_id=? AND woken_id=? AND note=?"
+                          " AND EXISTS (SELECT 1 FROM agents WHERE id=wake_state.agent_id AND host=? AND thread_id=?)",
+                          (DELIVERED_NOTE + r["note"][len(PENDING_NOTE):], r["id"], r["woken_id"], r["note"],
+                           bridge.HOST, r["thread_id"]))
 
 
 remind_manual = remind  # 暂停期间手动叫醒的也要确认

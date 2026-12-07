@@ -157,6 +157,7 @@ class WakeService:
 
     def run_forever(self) -> None:
         """前台运行（kopitiam wake）：Ctrl+C 退出。"""
+        db.init_db()
         self._loop()
 
     def _loop(self) -> None:

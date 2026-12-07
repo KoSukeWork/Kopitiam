@@ -41,7 +41,7 @@ from .config import (
 )
 
 # 12：曾用于 agy 托管（acp_sessions 表），已撤回；版本号不回退，免得 12 版做的备份恢复时被当成「更新版本」拒绝
-SCHEMA_VERSION = "13"  # 13：一览的手动叫醒请求和唤醒结果位置
+SCHEMA_VERSION = "14"  # 14：记录实际发出的唤醒编号
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
@@ -142,6 +142,7 @@ CREATE TABLE IF NOT EXISTS group_seen(group_id INTEGER PRIMARY KEY REFERENCES gr
 #   note = 最近一次的结果，给网页显示；enabled = 用户在网页上关掉某个 agent 的自动唤醒时为 0；
 #   user_at = 用户最近一次直接在这个 agent 的窗口里发消息的时间（是不是用户发的由适配器判断，见 detector.user_spoke）。
 #   manual_id = 网页提交、感知线程消费的手动叫醒编号后缀；note_upto = 最近结果关联的消息 id。
+#   woken_id = 最近一次唤醒的完整编号，用来确认同一批消息的哪一次唤醒被接收了。
 
 
 class _Fail(Exception):
@@ -188,13 +189,17 @@ def init_db() -> None:
                                     ("agents", "title", "TEXT"), ("wake_state", "user_at", "REAL"),
                                     ("messages", "group_id", "INTEGER"), ("messages", "to_all", "INTEGER"),
                                     ("agents", "last_group", "INTEGER"), ("wake_state", "manual_id", "TEXT"),
-                                    ("wake_state", "note_upto", "INTEGER")):
+                                    ("wake_state", "note_upto", "INTEGER"), ("wake_state", "woken_id", "TEXT")):
                 if col not in {r[1] for r in c.execute(f"PRAGMA table_info({table})")}:
                     try:
                         c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {typ}")
                     except sqlite3.OperationalError as e:
                         if "duplicate column" not in str(e):
                             raise
+                    if col == "woken_id":
+                        # 旧版按名字认领可能只更新了进程，留下不再属于该身份的桥接会话绑定。
+                        c.execute("UPDATE agents SET host=NULL, thread_id=NULL WHERE host=? AND (kind<>? OR pid IS NOT NULL)",
+                                  (bridge.HOST, bridge.KIND))
             c.execute("CREATE UNIQUE INDEX IF NOT EXISTS messages_remote_uid ON messages(remote_uid)")
             # 撤回的 agy 托管留下的表：它的外键会挡住永久删除那些 agy 身份，里面也没有别的用处
             c.execute("DROP TABLE IF EXISTS acp_sessions")
@@ -361,10 +366,12 @@ def _usable(row, pid: int) -> bool:
     return row["kind"] != "remote" and (not is_online(row) or _same_host(row, pid))
 
 
-def _drop_spare_names(c, name: str, keep: int) -> None:
+def _drop_spare_names(c, name: str, keep: int, *, bridged: bool = False) -> None:
     """认领到 name 以后，删掉离线、没有消息的 name-2、name-3……（以前多开时留下的空身份）。"""
     counts = _message_counts(c)
     for r in c.execute("SELECT * FROM agents WHERE name LIKE ? AND id <> ?", (name + "-%", keep)).fetchall():
+        if (r["host"] == bridge.HOST) != bridged:
+            continue
         # LIKE 里的 _ 是通配符，所以再精确核对一遍前缀
         if not r["name"].lower().startswith(name.lower() + "-"):
             continue
@@ -395,7 +402,8 @@ def claim(kind: str, cwd: str | None = None, *, name: str | None = None,
         try:
             if name is not None:
                 row = c.execute("SELECT * FROM agents WHERE name = ?", (name,)).fetchone()
-                if row is not None and _usable(row, pid):
+                # 按会话绑定的桥接身份即使离线也保留给桥接认领。
+                if row is not None and row["host"] != bridge.HOST and _usable(row, pid):
                     # 认领这一行：写 pid、pid_ctime、last_seen，kind 也更新
                     c.execute(
                         "UPDATE agents SET pid=?, pid_ctime=?, last_seen=?, kind=?, archived_at=NULL, trashed_at=NULL"
@@ -413,7 +421,7 @@ def claim(kind: str, cwd: str | None = None, *, name: str | None = None,
                         alt = c.execute("SELECT * FROM agents WHERE name = ?", (f"{name}-{i}",)).fetchone()
                         if alt is None:
                             break
-                        if _usable(alt, pid):
+                        if alt["host"] != bridge.HOST and _usable(alt, pid):
                             c.execute(
                                 "UPDATE agents SET pid=?, pid_ctime=?, last_seen=?, kind=?, archived_at=NULL,"
                                 " trashed_at=NULL WHERE id=?",
@@ -580,8 +588,8 @@ def claim_bridge(iid: str, launch_cwd: str, cwd: str, project: str) -> int:
                     c.execute("UPDATE agents SET thread_id=?, cwd=?, last_seen=?, archived_at=NULL, trashed_at=NULL"
                               " WHERE id=?", (iid, cwd, now_iso(), cand["id"]))
                     # 上次叫醒交给的是原来的会话：当成接收端换了，没读的那一批交给新会话（见 detector 的 redo）
-                    c.execute("UPDATE wake_state SET woken_pid=-1 WHERE agent_id=?", (cand["id"],))
-                    _drop_spare_names(c, cand["name"], cand["id"])
+                    c.execute("UPDATE wake_state SET woken_pid=-1, woken_id=NULL WHERE agent_id=?", (cand["id"],))
+                    _drop_spare_names(c, cand["name"], cand["id"], bridged=True)
                     c.execute("COMMIT")
                     return int(cand["id"])
             base = f"claude@{project or 'root'}"

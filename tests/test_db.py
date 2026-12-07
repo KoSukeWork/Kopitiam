@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kopitiam import config, db
+from kopitiam import bridge, config, db
 
 
 def test_norm_ignores_case_and_slash_direction():
@@ -328,7 +328,7 @@ def test_upgrade_drops_withdrawn_acp_sessions_table(home):
     with db._conn() as c:
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name='acp_sessions'").fetchone() is None
         c.execute("DELETE FROM agents WHERE id=?", (agent,))
-    assert db.get_meta("schema_version") == "13"
+    assert db.get_meta("schema_version") == "14"
 
 
 def test_v12_wake_progress_survives_board_migration(home):
@@ -336,11 +336,27 @@ def test_v12_wake_progress_survives_board_migration(home):
     with db._conn() as c:
         c.execute("ALTER TABLE wake_state DROP COLUMN manual_id")
         c.execute("ALTER TABLE wake_state DROP COLUMN note_upto")
+        c.execute("ALTER TABLE wake_state DROP COLUMN woken_id")
         c.execute("UPDATE meta SET value='12' WHERE key='schema_version'")
         c.execute("INSERT INTO wake_state(agent_id, seen_upto, woken_upto, enabled) VALUES(?, 23, 20, 0)", (agent,))
     db.init_db()
     with db._conn() as c:
         row = c.execute("SELECT * FROM wake_state WHERE agent_id=?", (agent,)).fetchone()
     assert (row["seen_upto"], row["woken_upto"], row["enabled"]) == (23, 20, 0)
-    assert row["manual_id"] is None and row["note_upto"] is None
-    assert db.get_meta("schema_version") == "13"
+    assert row["manual_id"] is None and row["note_upto"] is None and row["woken_id"] is None
+    assert db.get_meta("schema_version") == "14"
+
+
+def test_v13_migration_clears_stale_bridge_bindings_from_process_identities(home):
+    native = db.claim("claude", cwd=str(home), name="native", pid=os.getpid())
+    session = db.claim_bridge("current", str(home), str(home), "Home")
+    with db._conn() as c:
+        c.execute("ALTER TABLE wake_state DROP COLUMN woken_id")
+        c.execute("UPDATE meta SET value='13' WHERE key='schema_version'")
+        c.execute("UPDATE agents SET host=?, thread_id='old' WHERE id=?", (bridge.HOST, native))
+    db.init_db()
+    with db._conn() as c:
+        native_row = c.execute("SELECT * FROM agents WHERE id=?", (native,)).fetchone()
+        session_row = c.execute("SELECT * FROM agents WHERE id=?", (session,)).fetchone()
+    assert native_row["host"] is None and native_row["thread_id"] is None and db.is_online(native_row)
+    assert session_row["host"] == bridge.HOST and session_row["thread_id"] == "current"

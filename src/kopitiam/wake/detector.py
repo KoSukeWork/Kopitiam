@@ -40,7 +40,8 @@ class WakeCall:
     @property
     def wake_id(self) -> str:
         """这一次叫醒的唯一编号，适配器那边用来去重（同一次叫醒只生效一次）。"""
-        prefix = f"{self.agent_id}-{max(self.message_ids)}"
+        upto = max(self.message_ids)
+        prefix = f"{upto:012d}-{self.agent_id}" if self.kind == bridge.KIND else f"{self.agent_id}-{upto}"
         return f"{prefix}-m{self.manual_id}" if self.manual_id else prefix
 
 
@@ -257,8 +258,8 @@ def scan(check: Callable[[dict], str | None],
                         room["senders"].append(sender)
                 call.text = wake_text(senders, len(ok), rooms,
                                       prefix=bridge.TOOL_PREFIX if a["kind"] == bridge.KIND else None)
-                c.execute("UPDATE wake_state SET woken_upto=?, woken_pid=?, woken_at=?, note=NULL, note_upto=NULL"
-                          " WHERE agent_id=?", (max(call.message_ids), a["pid"], time.time(), a["id"]))
+                c.execute("UPDATE wake_state SET woken_upto=?, woken_pid=?, woken_at=?, woken_id=?, note=NULL, note_upto=NULL"
+                          " WHERE agent_id=?", (max(call.message_ids), a["pid"], time.time(), call.wake_id, a["id"]))
                 calls.append(call)
             c.execute("COMMIT")
         except BaseException:
@@ -272,15 +273,17 @@ def record(call: WakeCall, error: str | None, note: str | None = None) -> None:
 
     note：适配器自己的说法（比如 Codex 桌面版只是「交给它，这一轮做完再读」），不给就是「已叫醒」。
     """
+    upto = max(call.message_ids)
     with closing(db.connect()) as c:
         if error:
-            c.execute("UPDATE wake_state SET woken_upto=?, note=?, note_upto=? WHERE agent_id=? AND woken_upto=?",
-                      (call.prev_woken_upto, f"叫醒失败：{error}", max(call.message_ids), call.agent_id, max(call.message_ids)))
+            c.execute("UPDATE wake_state SET woken_upto=?, woken_id=NULL, note=?, note_upto=?"
+                      " WHERE agent_id=? AND woken_id=?",
+                      (call.prev_woken_upto, f"叫醒失败：{error}", upto, call.agent_id, call.wake_id))
         else:
             what = f"{'、'.join(call.senders)} 的 {len(call.message_ids)} 条"
-            c.execute("UPDATE wake_state SET woken_at=?, note=?, note_upto=? WHERE agent_id=? AND woken_upto=?",
-                      (time.time(), f"{note}（{what}）" if note else f"已叫醒（{what}）", max(call.message_ids),
-                       call.agent_id, max(call.message_ids)))
+            c.execute("UPDATE wake_state SET woken_at=?, note=?, note_upto=? WHERE agent_id=? AND woken_id=?",
+                      (time.time(), f"{note}（{what}）" if note else f"已叫醒（{what}）", upto,
+                       call.agent_id, call.wake_id))
 
 
 def set_enabled(agent_id: int, value: bool) -> None:

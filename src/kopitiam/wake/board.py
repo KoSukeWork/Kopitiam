@@ -7,7 +7,7 @@ from collections import Counter, defaultdict
 
 from .. import db
 from ..config import WAKE_NEEDS_YOU, WHO_WINDOW
-from . import detector, service
+from . import claude_bridge, detector, service
 
 
 def _status(row, pending, *, online, running, paused, reason, busy, now):
@@ -24,8 +24,8 @@ def _status(row, pending, *, online, running, paused, reason, busy, now):
     # 升级前的结果没记消息编号，用已感知的位置判断它是否还可能相关。
     relevant_note = (oldest <= (row["seen_upto"] or 0) if note_upto is None
                      else any(msg["id"] == note_upto for msg in pending))
-    if relevant_note:
-        note = row["note"] or ""
+    note = (row["note"] or "") if relevant_note else ""
+    if note:
         if "连续来回超过" in note or "来回上限是 0" in note:
             return "limited", True
         if note.startswith("叫醒失败："):
@@ -33,7 +33,10 @@ def _status(row, pending, *, online, running, paused, reason, busy, now):
         if note.startswith(detector.WAITING_NOTE_PREFIX):
             return "waiting", False
     if oldest <= (row["woken_upto"] or 0):
-        if busy is not True and row["woken_at"] is not None and now - row["woken_at"] >= WAKE_NEEDS_YOU:
+        overdue = busy is not True and row["woken_at"] is not None and now - row["woken_at"] >= WAKE_NEEDS_YOU
+        if note.startswith(claude_bridge.PENDING_NOTE):
+            return "receiving", overdue
+        if overdue:
             return "unread", True
         return "delivered", False
     if oldest <= (row["seen_upto"] or 0):

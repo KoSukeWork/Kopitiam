@@ -229,6 +229,31 @@ def test_1_messages_work_without_heartbeat(server, proj):
     assert "回你" in call("kopitiam_read", who=caller(A, proj))
 
 
+def test_named_native_claim_skips_offline_bridge_bindings(server, proj):
+    beat(A)
+    assert name_of(call("kopitiam_whoami", who=caller(A, proj))) == "claude@Def"
+    beat(B)
+    assert name_of(call("kopitiam_whoami", who=caller(B, proj))) == "claude@Def-2"
+    beat(A, age=bridge.ONLINE_WINDOW + 1)
+    beat(B, age=bridge.ONLINE_WINDOW + 1)
+
+    native = mcp_server.start("claude", "claude@Def")
+    row = _agent("claude@Def-3")
+    assert row["id"] == native and db.is_online(row)
+    assert row["host"] is None and row["thread_id"] is None
+    assert _agent("claude@Def")["thread_id"] == A
+    assert _agent("claude@Def-2")["thread_id"] == B
+    assert mcp_server.start("claude", "claude@Def") == native
+
+
+def test_native_base_claim_keeps_offline_bridge_suffix(server, proj):
+    native = db.claim("claude", cwd=str(proj), name="claude@Def", pid=os.getpid())
+    assert name_of(call("kopitiam_whoami", who=caller(A, proj))) == "claude@Def-2"
+
+    assert db.claim("claude", cwd=str(proj), name="claude@Def", pid=os.getpid()) == native
+    assert _agent("claude@Def-2")["thread_id"] == A
+
+
 # ---- 验收 2：在线状态 ----
 
 
@@ -315,12 +340,13 @@ def test_3_wake_writes_file_and_follows_delivery(server, proj, web):
 
     w = web("/api/wake")["agents"]["claude@Def"]
     assert w["reason"] is None and w["note"].startswith(claude_bridge.PENDING_NOTE)
+    db.set_meta("wake_alive", str(time.time()))  # 测试网页没跑感知线程
+    assert web("/api/board")["agents"][0]["status"] == "receiving"
     # 那边交给 Claude 以后把编号记进 wake_taken：网页显示已叫醒
     files[0].unlink()
     beat(A, wake_taken=["000000000001-9", body["id"]])
     claude_bridge.remind()
     assert web("/api/wake")["agents"]["claude@Def"]["note"] == "已叫醒（user 的 1 条）"
-    db.set_meta("wake_alive", str(time.time()))  # 一览按「自动唤醒在运行」判断（测试里的网页没跑感知线程）
     board = {a["name"]: a for a in web("/api/board")["agents"]}
     assert board["claude@Def"]["status"] == "delivered"
 
@@ -336,6 +362,40 @@ def test_3_wake_writes_file_and_follows_delivery(server, proj, web):
     assert [c.name for c, _ in service.run_once()] == ["claude@Def"]
     second = wake_files(A)
     assert len(second) == 1 and second[0].stem > body["id"]  # 编号按字典序递增
+
+
+def test_manual_wake_waits_for_its_own_receipt(server, proj, web):
+    beat(A)
+    call("kopitiam_whoami", who=caller(A, proj))
+    service.run_once()
+    assert web("/api/send", {"text": "@claude@Def 帮我看下登录页"})["ok"]
+    (first, err), = service.run_once()
+    assert err is None
+    earlier_ids = [first.wake_id]
+    (file,) = wake_files(A)
+    assert file.stem == first.wake_id
+    file.unlink()
+    beat(A, wake_taken=earlier_ids)
+    claude_bridge.remind()
+    db.set_meta("wake_alive", str(time.time()))
+
+    for _ in range(2):
+        assert web("/api/board/wake", {"name": "claude@Def"})["ok"]
+        (manual, err), = service.run_once()
+        assert err is None and manual.message_ids == first.message_ids and manual.wake_id not in earlier_ids
+        (file,) = wake_files(A)
+        assert file.stem == manual.wake_id
+
+        claude_bridge.remind()
+        assert web("/api/wake")["agents"]["claude@Def"]["note"].startswith(claude_bridge.PENDING_NOTE)
+        assert web("/api/board")["agents"][0]["status"] == "receiving"
+
+        file.unlink()
+        earlier_ids.append(manual.wake_id)
+        beat(A, wake_taken=earlier_ids)
+        claude_bridge.remind()
+        assert web("/api/wake")["agents"]["claude@Def"]["note"] == "已叫醒（user 的 1 条）"
+        assert web("/api/board")["agents"][0]["status"] == "delivered"
 
 
 def test_3_busy_too_long_counts_as_interrupted(server, proj):
