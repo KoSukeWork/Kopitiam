@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import io
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -15,12 +17,13 @@ import urllib.request
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import anyio
 import pytest
 from mcp.shared.memory import create_connected_server_and_client_session
 
-from kopitiam import bridge, db, mcp_server
+from kopitiam import bridge, db, mcp_server, relay, relay_guest
 from kopitiam.relay import Relay
 from kopitiam.db import Chat
 from kopitiam.wake import claude_bridge, detector, service
@@ -570,15 +573,19 @@ def test_bridge_attachments_only_accept_shared_file_areas(server, proj, home):
         assert call("kopitiam_send", args | {"files": [str(allowed)]}).endswith("（附件 1 个）")
 
 
+def directory_link(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+
 def test_bridge_file_guard_rejects_links_out_of_shared_area(server, home):
     outside = home / "local-only"
     outside.mkdir()
     (outside / "note.txt").write_text("local", encoding="utf-8")
     link = bridge.bridge_dir() / "outbox" / "linked"
-    if os.name == "nt":
-        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(link), str(outside)], check=True, capture_output=True)
-    else:
-        link.symlink_to(outside, target_is_directory=True)
+    directory_link(link, outside)
     with pytest.raises(ValueError, match="files 必须是"):
         bridge.input_file(str(link / "note.txt"), "files", *bridge.ATTACHMENT_DIRS)
 
@@ -587,13 +594,105 @@ def test_bridge_file_guard_rejects_links_out_of_shared_area(server, home):
 def relay_pair(server, home, monkeypatch):
     guest = home / "guest-state" / "relay"
     monkeypatch.setenv("KOPITIAM_BRIDGE_STATE", str(guest.parent))
-    transport = Relay(lambda script: [sys.executable, "-u", "-c", script])
+    transport = Relay(lambda script: [sys.executable, "-I", "-u", "-c", script])
     monkeypatch.setattr(mcp_server, "_RELAY", transport)
     try:
         transport.sync()
         yield transport, guest
     finally:
         transport.close()
+
+
+def test_relay_command_lookup_skips_plugin_working_directory(tmp_path, monkeypatch):
+    plugin = tmp_path / "plugin"
+    installed = tmp_path / "installed"
+    name = "cage.exe" if os.name == "nt" else "cage"
+    for folder in (plugin, installed):
+        folder.mkdir()
+        executable = folder / name
+        executable.touch()
+        executable.chmod(0o755)
+    monkeypatch.chdir(plugin)
+    monkeypatch.setenv("PATH", os.pathsep.join(("", ".", str(plugin), str(installed))))
+    assert relay._cage_executable() == (installed / name).resolve()
+
+
+def test_relay_oversized_frame_fails_without_waiting_for_a_complete_line(monkeypatch):
+    monkeypatch.setattr(relay, "MAX_FRAME", 8)
+    process = SimpleNamespace(stdin=io.BytesIO(), stdout=io.BytesIO(b"x" * 20 + b"\n"))
+    incoming = queue.Queue()
+    result = queue.Queue(maxsize=1)
+    incoming.put((b"{}\n", result))
+    relay._serve_pipe(process, incoming)
+    assert result.get_nowait() is None
+
+
+def test_relay_recovers_from_malformed_reply_in_background(server, home, monkeypatch):
+    guest = home / "guest-state" / "relay"
+    monkeypatch.setenv("KOPITIAM_BRIDGE_STATE", str(guest.parent))
+    monkeypatch.setattr(relay, "INTERVAL", 0.02)
+    monkeypatch.setattr(relay, "MAX_RETRY_INTERVAL", 0.05)
+    heartbeat = guest / "sessions" / f"{A}.json"
+    heartbeat.parent.mkdir(parents=True)
+    heartbeat.write_text(json.dumps({"protocol": 1, "iid": A}), encoding="utf-8")
+    malformed = (
+        "import json,sys\n"
+        "for line in sys.stdin:\n"
+        "    reply = {'ok': True} if json.loads(line)['op'] == 'init' else {'sessions': [1], 'events': {}, 'wakes': []}\n"
+        "    print(json.dumps(reply), flush=True)\n"
+    )
+    launches = []
+
+    def command(script):
+        launches.append(script)
+        return [sys.executable, "-I", "-u", "-c", malformed if len(launches) == 1 else script]
+
+    transport = Relay(command)
+    try:
+        transport.start()
+        deadline = time.monotonic() + 5
+        while A not in transport.iids and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert A in transport.iids
+        assert len(launches) == 2
+        assert transport.thread.is_alive()
+    finally:
+        transport.close()
+
+
+def test_relay_skips_malformed_snapshot_records_and_linked_host_directory(home):
+    root = home / "relay-host"
+    records = {
+        f"{A}.json": None,
+        f"{B}.json": {"age": False, "payload": {"protocol": 1, "iid": B}},
+        f"{C}.json": {"age": 0, "payload": {"protocol": 1, "iid": C}},
+    }
+    assert Relay._save_snapshot(root, "sessions", records) == [f"{C}.json"]
+    outside = home / "outside"
+    outside.mkdir()
+    directory_link(root / "events", outside)
+    events = {f"{A}-1.json": {"age": 0, "payload": {"protocol": 1}}}
+    assert Relay._save_snapshot(root, "events", events) == []
+    assert not list(outside.iterdir())
+
+
+def test_relay_rejects_linked_session_and_wake_directories(home):
+    root = home / "relay-guest"
+    outside = home / "outside"
+    outside.mkdir()
+    root.mkdir()
+    (outside / f"{A}.json").write_text(json.dumps({"protocol": 1, "iid": A}), encoding="utf-8")
+    linked = root / "linked"
+    directory_link(linked, outside)
+    with pytest.raises(ValueError, match="links"):
+        relay_guest.snapshot(root, "linked", now=time.time(), max_age=60)
+
+    relay_guest.request(root, {"op": "init", "instructions": "", "meta": {"protocol": 1}})
+    (root / "sessions" / f"{A}.json").write_text(json.dumps({"protocol": 1, "iid": A}), encoding="utf-8")
+    directory_link(root / "wake" / A, outside)
+    reply = relay_guest.sync(root, {"wakes": [[A, "test-wake", {"protocol": 1, "id": "test-wake"}]]})
+    assert reply["wakes"] == []
+    assert not (outside / "test-wake.json").exists()
 
 
 def test_private_relay_registers_wakes_and_confirms_existing_receipt(relay_pair, proj):

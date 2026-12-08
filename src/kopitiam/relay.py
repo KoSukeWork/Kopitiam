@@ -6,7 +6,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import threading
 import time
@@ -15,15 +14,33 @@ from pathlib import Path
 
 from . import bridge
 from .config import FILE_MAX, safe
-from .relay_guest import EVENT, TRANSCRIPT_LIMIT
+from .relay_guest import EVENT, MAX_FRAME, MAX_RECORD, TRANSCRIPT_LIMIT, checked_path, regular_file
 
 INTERVAL = 1.0
+MAX_RETRY_INTERVAL = 8.0
 TIMEOUT = 12.0
 REFERENCE = "bridge:"
 
 
 class RelayError(RuntimeError):
     pass
+
+
+def _cage_executable() -> Path:
+    name = "cage.exe" if os.name == "nt" else "cage"
+    cwd = Path.cwd().resolve()
+    for entry in os.get_exec_path():
+        directory = Path(entry.strip('"'))
+        if not directory.is_absolute():
+            continue
+        try:
+            directory = directory.resolve()
+            candidate = (directory / name).resolve()
+            if directory != cwd and candidate.parent != cwd and candidate.is_file() and os.access(candidate, os.X_OK):
+                return candidate
+        except (OSError, RuntimeError, ValueError):
+            continue
+    raise RelayError("会话连接未就绪")
 
 
 def _serve_pipe(process: subprocess.Popen, incoming: queue.Queue) -> None:
@@ -33,11 +50,11 @@ def _serve_pipe(process: subprocess.Popen, incoming: queue.Queue) -> None:
             try:
                 process.stdin.write(payload)
                 process.stdin.flush()
-                reply = process.stdout.readline()
-                if not reply:
+                reply = process.stdout.readline(MAX_FRAME + 1)
+                if not reply or len(reply) > MAX_FRAME or not reply.endswith(b"\n"):
                     raise EOFError
                 result.put(json.loads(reply))
-            except (OSError, ValueError, EOFError):
+            except (OSError, ValueError, EOFError, RecursionError):
                 result.put(None)
                 break
 
@@ -82,10 +99,7 @@ class Relay:
         if self.command:
             command = self.command(script)
         else:
-            binary = shutil.which("cage")
-            if not binary:
-                raise RelayError("会话连接未就绪")
-            command = [binary, "run", "--workdir", "/", "python3", "-u", "-c", script]
+            command = [str(_cage_executable()), "run", "--workdir", "/", "python3", "-I", "-u", "-c", script]
         try:
             self.process = subprocess.Popen(
                 command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -98,8 +112,11 @@ class Relay:
         self._send({"op": "init", "meta": bridge.meta(), "instructions": bridge.INSTRUCTIONS})
 
     def _send(self, message: dict) -> dict:
+        payload = json.dumps(message).encode() + b"\n"
+        if len(payload) > MAX_FRAME:
+            raise RelayError("会话连接的传输内容太大")
         result = queue.Queue(maxsize=1)
-        self.incoming.put((json.dumps(message).encode() + b"\n", result))
+        self.incoming.put((payload, result))
         try:
             reply = result.get(timeout=TIMEOUT)
         except queue.Empty:
@@ -109,6 +126,16 @@ class Relay:
             raise RelayError("会话连接中断，请稍后重试")
         if reply.get("error"):
             raise RelayError("会话连接无法完成这次传输")
+        expected = {
+            "sync": {"sessions": dict, "events": dict, "wakes": list},
+            "download": {"data": str},
+            "upload": {"path": str},
+        }
+        operation = message["op"]
+        if ((operation == "init" and reply.get("ok") is not True)
+                or not all(isinstance(reply.get(key), kind) for key, kind in expected.get(operation, {}).items())):
+            self._disconnect()
+            raise RelayError("会话连接的返回格式无效，请稍后重试")
         return reply
 
     def _request(self, message: dict) -> dict:
@@ -125,52 +152,80 @@ class Relay:
             return self._send(message)
 
     def _loop(self) -> None:
+        delay = INTERVAL
         while not self.stopping.is_set():
             try:
                 self.sync()
             except (OSError, RelayError):
-                pass
-            self.stopping.wait(INTERVAL)
+                delay = min(delay * 2, MAX_RETRY_INTERVAL)
+            else:
+                delay = INTERVAL
+            self.stopping.wait(delay)
 
     def sync(self) -> None:
         with self.lock:
             root = bridge.bridge_dir()
             wakes = {}
             for iid in self.iids:
-                for f in (root / "wake" / iid).glob("*.json"):
+                try:
+                    folder = checked_path(root, "wake", iid)
+                except ValueError:
+                    continue
+                for f in folder.glob("*.json"):
                     if not bridge.valid_iid(f.stem):
                         continue
                     try:
-                        body = json.loads(f.read_bytes())
-                    except (ValueError, OSError):
+                        f = checked_path(root, "wake", iid, f.name)
+                        regular_file(f, MAX_RECORD)
+                        with f.open("rb") as stream:
+                            raw = stream.read(MAX_RECORD + 1)
+                        if len(raw) > MAX_RECORD:
+                            continue
+                        body = json.loads(raw)
+                    except (ValueError, OSError, RecursionError):
                         continue
                     if isinstance(body, dict):
-                        wakes[iid, f.stem] = (f, body)
+                        wakes[iid, f.stem] = body
             reply = self._request({"op": "sync", "ack_events": self.ack_events,
-                                   "wakes": [[*key, body] for key, (_, body) in wakes.items()]})
-            self.iids = {name[:-5] for name in self._save_snapshot(root, "sessions", reply.get("sessions"))}
-            self.ack_events = self._save_snapshot(root, "events", reply.get("events"))
-            for item in reply.get("wakes", []):
-                if isinstance(item, list) and len(item) == 2 and tuple(item) in wakes:
-                    wakes[tuple(item)][0].unlink(missing_ok=True)
+                                   "wakes": [[*key, body] for key, body in wakes.items()]})
+            self.iids = {name[:-5] for name in self._save_snapshot(root, "sessions", reply["sessions"])}
+            self.ack_events = self._save_snapshot(root, "events", reply["events"])
+            for item in reply["wakes"]:
+                if not isinstance(item, list) or len(item) != 2 or not all(isinstance(value, str) for value in item):
+                    continue
+                iid, wid = item
+                if (iid, wid) in wakes:
+                    try:
+                        checked_path(root, "wake", iid, f"{wid}.json").unlink(missing_ok=True)
+                    except ValueError:
+                        continue
 
     @staticmethod
-    def _save_snapshot(root: Path, folder: str, records: dict | None) -> list[str]:
+    def _save_snapshot(root: Path, folder: str, records: dict) -> list[str]:
         saved = []
         now = time.time()
-        for name, item in (records or {}).items():
+        for name, item in records.items():
+            if not isinstance(item, dict):
+                continue
             if folder == "sessions":
                 if not name.endswith(".json") or not bridge.valid_iid(name[:-5]):
                     continue
             elif not EVENT.fullmatch(name):
                 continue
             age, body = item.get("age"), item.get("payload")
-            if not isinstance(age, (int, float)) or not 0 <= age < 86400 or not isinstance(body, dict):
+            if (type(age) not in (int, float) or not 0 <= age < 86400
+                    or not isinstance(body, dict) or body.get("protocol") != bridge.PROTOCOL):
                 continue
             if folder == "sessions" and body.get("iid") != name[:-5]:
                 continue
-            path = root / folder / name
-            bridge.atomic_write(path, json.dumps(body, ensure_ascii=False))
+            try:
+                path = checked_path(root, folder, name)
+                text = json.dumps(body, ensure_ascii=False, allow_nan=False)
+                if len(text.encode("utf-8")) > MAX_RECORD:
+                    continue
+            except (ValueError, RecursionError):
+                continue
+            bridge.atomic_write(path, text)
             os.utime(path, (now, now - age))
             saved.append(name)
         return saved
@@ -188,7 +243,13 @@ class Relay:
                 or (expected is not None and "/".join(parts[1:]) != expected)):
             raise RelayError("文件必须由当前会话通过桥接提交")
         response = self._request({"op": "download", "parts": parts})
-        data = base64.b64decode(response["data"], validate=True)
+        encoded = response["data"]
+        if len(encoded) > 4 * ((limit + 2) // 3):
+            raise RelayError("文件超过允许的大小")
+        try:
+            data = base64.b64decode(encoded, validate=True)
+        except ValueError:
+            raise RelayError("会话连接无法完成这次传输") from None
         if len(data) > limit:
             raise RelayError("文件超过允许的大小")
         return safe(parts[2]).strip(". ") or "attachment", data
